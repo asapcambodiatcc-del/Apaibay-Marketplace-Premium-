@@ -15,6 +15,7 @@ import {
   getActiveFirebaseEnvironmentReport,
   checkFirebaseReadiness,
 } from './server/repositories/serverFirestore';
+import { telemetryService } from './server/monitoring/telemetryService';
 
 export function resolveAllowedCorsOrigins(): Set<string> {
   const allowed = new Set<string>();
@@ -78,6 +79,7 @@ function parseCliServerOptions(argv: string[]): { port?: number; host?: string }
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   const cliOpts = parseCliServerOptions(process.argv);
   const PORT = cliOpts.port ?? (Number(process.env.PORT) || 3000);
   const HOST = cliOpts.host || '0.0.0.0';
@@ -136,6 +138,9 @@ async function startServer() {
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     if (req.path.startsWith('/api/')) {
       res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Cache-Control', 'no-store');
@@ -166,6 +171,36 @@ async function startServer() {
       res.sendStatus(204);
       return;
     }
+    next();
+  });
+
+  // Request Telemetry & Timing Middleware (tracks /api latency, 4xx/5xx counts, never logs secrets/tokens/PII)
+  app.use('/api', (req, res, next) => {
+    const startMs = Date.now();
+    let finalized = false;
+    telemetryService.incrementInFlight();
+
+    const finalize = (timedOut: boolean) => {
+      if (finalized) return;
+      finalized = true;
+      telemetryService.decrementInFlight();
+      const durationMs = Date.now() - startMs;
+      const statusCode = res.statusCode || (timedOut ? 408 : 500);
+      telemetryService.recordRequest({
+        method: req.method,
+        path: req.originalUrl || req.path || '/',
+        statusCode,
+        durationMs,
+        timedOut,
+      });
+    };
+
+    res.on('finish', () => finalize(false));
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        finalize(true);
+      }
+    });
     next();
   });
 
@@ -257,6 +292,18 @@ async function startServer() {
           isConfigured: p.isConfigured,
         })),
       },
+      telemetrySummary: (() => {
+        const snap = telemetryService.getSnapshot();
+        return {
+          totalRequests: snap.totalRequests,
+          inFlightRequests: snap.inFlightRequests,
+          errors4xx: snap.errors4xx,
+          errors5xx: snap.errors5xx,
+          authFailuresTotal: snap.authFailures.total,
+          avgLatencyMs: snap.overallLatencyMs.avg,
+          p95LatencyMs: snap.overallLatencyMs.p95,
+        };
+      })(),
       timestamp: new Date().toISOString(),
     });
   });
@@ -293,13 +340,16 @@ async function startServer() {
     });
   }
 
-  // Safe global error handler middleware (prevents leaking internal stack traces in production)
+  // Safe global error handler middleware (prevents leaking internal stack traces or secrets)
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    console.error('[ServerError] Unhandled error:', err?.message || err);
+    telemetryService.recordError('unhandled_express_error', err, {
+      method: req.method,
+      path: req.originalUrl || req.path,
+    });
     if (res.headersSent) {
       return next(err);
     }
-    res.status(500).json({
+    res.status(err?.statusCode || 500).json({
       success: false,
       error: process.env.NODE_ENV === 'production' ? 'Internal server error.' : String(err?.message || err),
     });

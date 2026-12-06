@@ -8,6 +8,7 @@ import {
   onSnapshot,
 } from 'firebase/firestore';
 import { db, auth } from '../../services/firebase/config';
+import { authenticatedFetch } from '../../services/authenticatedFetch';
 import { handleFirestoreError, OperationType } from '../../services/firebase/firestoreErrors';
 import { NotificationItem } from '../../types';
 import { NotificationRepository } from '../NotificationRepository';
@@ -37,9 +38,8 @@ export class FirebaseNotificationRepository implements NotificationRepository {
     const current = auth.currentUser;
     if (current) {
       try {
-        const token = await current.getIdToken();
-        const res = await fetch('/api/commerce/notifications', {
-          headers: { Authorization: `Bearer ${token}` },
+        const res = await authenticatedFetch('/api/commerce/notifications', {
+          dispatchSessionEvent: false,
         });
         const body = await res.json();
         if (res.ok && body.success && Array.isArray(body.notifications)) {
@@ -81,10 +81,9 @@ export class FirebaseNotificationRepository implements NotificationRepository {
     const current = auth.currentUser;
     if (current) {
       try {
-        const token = await current.getIdToken();
-        const res = await fetch(`/api/commerce/notifications/${encodeURIComponent(notificationId)}/read`, {
+        const res = await authenticatedFetch(`/api/commerce/notifications/${encodeURIComponent(notificationId)}/read`, {
           method: 'PATCH',
-          headers: { Authorization: `Bearer ${token}` },
+          dispatchSessionEvent: false,
         });
         if (res.ok) return;
       } catch {

@@ -1,4 +1,4 @@
-import { auth } from './firebase/config';
+import { authenticatedFetch } from './authenticatedFetch';
 import { PaymentIntent, PaymentStatus, PaymentMethodType } from '../types/payment';
 
 export interface CreateIntentParams {
@@ -24,27 +24,20 @@ export interface ConfirmActionParams {
 }
 
 export class PaymentClient {
-  private static async getAuthHeaders(): Promise<Record<string, string>> {
-    const user = auth.currentUser;
-    if (!user) {
-      throw new Error('Authentication required for payment transactions.');
-    }
-    const token = await user.getIdToken();
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    };
-  }
-
   /**
    * POST /api/payments/intents
    * Creates an authoritative payment intent on the backend.
    */
   static async createIntent(params: CreateIntentParams): Promise<PaymentIntent> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/payments/intents', {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (params.idempotencyKey) {
+      headers['Idempotency-Key'] = params.idempotencyKey;
+    }
+
+    const res = await authenticatedFetch('/api/payments/intents', {
       method: 'POST',
       headers,
+      idempotentRetry: Boolean(params.idempotencyKey),
       body: JSON.stringify(params),
     });
 
@@ -65,10 +58,9 @@ export class PaymentClient {
     orderStatus: string;
     success: boolean;
   }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/payments/intents/${params.intentId}/confirm`, {
+    const res = await authenticatedFetch(`/api/payments/intents/${encodeURIComponent(params.intentId)}/confirm`, {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         simulationToken: params.simulationToken,
         safePaymentData: params.safePaymentData,
@@ -96,10 +88,9 @@ export class PaymentClient {
     status: PaymentStatus;
     success: boolean;
   }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/payments/intents/${params.intentId}/action`, {
+    const res = await authenticatedFetch(`/api/payments/intents/${encodeURIComponent(params.intentId)}/action`, {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         challengeId: params.challengeId,
         simulationOutcome: params.simulationOutcome,
@@ -131,7 +122,10 @@ export class PaymentClient {
       readinessStatus?: string;
     }>;
   }> {
-    const res = await fetch('/api/payments/config');
+    const res = await authenticatedFetch('/api/payments/config', {
+      optionalAuth: true,
+      dispatchSessionEvent: false,
+    });
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error || 'Failed to fetch payment configuration.');
@@ -144,10 +138,9 @@ export class PaymentClient {
    * Cancels a pending payment.
    */
   static async cancelPayment(intentId: string): Promise<PaymentIntent> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/payments/intents/${intentId}/cancel`, {
+    const res = await authenticatedFetch(`/api/payments/intents/${encodeURIComponent(intentId)}/cancel`, {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
     });
 
     const body = await res.json();
@@ -162,10 +155,8 @@ export class PaymentClient {
    * Retrieves single payment intent.
    */
   static async getIntent(intentId: string): Promise<PaymentIntent> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/payments/intents/${intentId}`, {
+    const res = await authenticatedFetch(`/api/payments/intents/${encodeURIComponent(intentId)}`, {
       method: 'GET',
-      headers,
     });
 
     const body = await res.json();
@@ -180,7 +171,10 @@ export class PaymentClient {
    * Returns supported cryptocurrency payment options.
    */
   static async getCryptoOptions(): Promise<any[]> {
-    const res = await fetch('/api/payments/crypto/options');
+    const res = await authenticatedFetch('/api/payments/crypto/options', {
+      optionalAuth: true,
+      dispatchSessionEvent: false,
+    });
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error || 'Failed to fetch cryptocurrency options.');
@@ -193,15 +187,15 @@ export class PaymentClient {
    * Estimates crypto pay amount and rate for order total USD.
    */
   static async estimateCrypto(orderId: string, cryptoKey: string): Promise<any> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/payments/crypto/estimate', {
+    const res = await authenticatedFetch('/api/payments/crypto/estimate', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
+      idempotentRetry: true,
       body: JSON.stringify({ orderId, cryptoKey }),
     });
     const body = await res.json();
     if (!res.ok || !body.success) {
-      throw new Error(body?.error || 'Failed to calculate crypto estimate.');
+      throw new Error(body?.error?.message || body?.error || 'Failed to calculate crypto estimate.');
     }
     return body.data;
   }
@@ -211,14 +205,9 @@ export class PaymentClient {
    * Polls live crypto payment status, remaining time, and confirmations.
    */
   static async getCryptoStatus(paymentId: string): Promise<any> {
-    let headers: Record<string, string> = {};
-    try {
-      headers = await this.getAuthHeaders();
-    } catch {
-      // Continue unauthenticated if user is guest
-    }
-
-    const res = await fetch(`/api/payments/crypto/${paymentId}/status`, { headers });
+    const res = await authenticatedFetch(`/api/payments/crypto/${encodeURIComponent(paymentId)}/status`, {
+      optionalAuth: false,
+    });
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || body?.error || 'Failed to check cryptocurrency payment status.');
@@ -231,17 +220,9 @@ export class PaymentClient {
    * Sandbox simulation trigger for instant test verification.
    */
   static async simulateCrypto(paymentId: string, outcome: string = 'paid'): Promise<any> {
-    let headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    try {
-      const authHeaders = await this.getAuthHeaders();
-      headers = { ...headers, ...authHeaders };
-    } catch {
-      // Continue
-    }
-
-    const res = await fetch(`/api/payments/crypto/${paymentId}/simulate`, {
+    const res = await authenticatedFetch(`/api/payments/crypto/${encodeURIComponent(paymentId)}/simulate`, {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ outcome }),
     });
     const body = await res.json();

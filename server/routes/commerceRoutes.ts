@@ -1,11 +1,26 @@
+import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import { verifyFirebaseUser, optionalFirebaseUser } from '../auth/verifyFirebaseUser';
+import { createRateLimiter } from '../auth/rateLimiter';
 import { validateCreateOrderInput } from '../validation/orderValidation';
 import { OrderService, CommerceError } from '../commerce/orderService';
 import { validateAuthoritativeCoupon } from '../commerce/couponService';
 import { getAllShippingOptions } from '../commerce/shippingService';
 import { validateStatusTransition, normalizeStatus } from '../commerce/orderLifecycle';
-import { db, doc, getDoc, getDocs, updateDoc, setDoc, collection, query, where } from '../repositories/serverFirestore';
+import {
+  db,
+  doc,
+  getDoc,
+  getDocs,
+  updateDoc,
+  setDoc,
+  collection,
+  query,
+  where,
+  runTransactionWithRetry,
+  firebaseConfig,
+} from '../repositories/serverFirestore';
+import { telemetryService } from '../monitoring/telemetryService';
 import { SellerLedgerService } from '../commerce/sellerLedgerService';
 import { DisputeService } from '../commerce/disputeService';
 import { KycService, sanitizePublicSellerOwnerName } from '../commerce/kycService';
@@ -24,11 +39,19 @@ const router = Router();
 
 const assertVerifiedActiveSeller = sharedAssertVerifiedActiveSeller;
 
+const quoteRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 300, keyPrefix: 'commerce-quote', keyStrategy: 'user-or-ip' });
+const orderCreateRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 30, keyPrefix: 'commerce-order', keyStrategy: 'user-or-ip' });
+const sellerApplyRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 15, keyPrefix: 'commerce-seller-apply', keyStrategy: 'user-or-ip' });
+const productMutationRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 60, keyPrefix: 'commerce-product-mut', keyStrategy: 'user-or-ip' });
+const payoutRequestRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 20, keyPrefix: 'commerce-payout-req', keyStrategy: 'user-or-ip' });
+const disputeRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 20, keyPrefix: 'commerce-dispute', keyStrategy: 'user-or-ip' });
+const kycMutationRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 30, keyPrefix: 'commerce-kyc', keyStrategy: 'user-or-ip' });
+
 /**
  * POST /api/commerce/checkout/quote
  * Authoritative price quote calculation (client prices are completely ignored)
  */
-router.post('/checkout/quote', optionalFirebaseUser, async (req: Request, res: Response) => {
+router.post('/checkout/quote', optionalFirebaseUser, quoteRateLimiter, async (req: Request, res: Response) => {
   try {
     const { items, shippingOption, couponCode } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
@@ -61,7 +84,7 @@ router.post('/checkout/quote', optionalFirebaseUser, async (req: Request, res: R
  * Authoritative order creation with stock validation, inventory decrement,
  * and idempotency guard.
  */
-router.post('/orders', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/orders', verifyFirebaseUser, orderCreateRateLimiter, async (req: Request, res: Response) => {
   try {
     const validation = validateCreateOrderInput(req.body);
     if (!validation.valid) {
@@ -264,7 +287,7 @@ router.get('/shipping/options', (req: Request, res: Response) => {
  * PATCH /api/commerce/products/:productId/inventory
  * Server-side Seller Ownership: Only the owning seller or admin can update product stock
  */
-router.patch('/products/:productId/inventory', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.patch('/products/:productId/inventory', verifyFirebaseUser, productMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const { productId } = req.params;
     const { stock } = req.body;
@@ -286,59 +309,46 @@ router.patch('/products/:productId/inventory', verifyFirebaseUser, async (req: R
       return;
     }
 
-    const prodDocRef = doc(db, 'products', productId);
-    const snap = await getDoc(prodDocRef);
+    await runTransactionWithRetry(db, async (tx) => {
+      const prodDocRef = doc(db, 'products', productId);
+      const snap = await tx.get(prodDocRef);
 
-    if (!snap.exists()) {
-      res.status(404).json({
-        success: false,
-        error: { code: 'PRODUCT_NOT_FOUND', message: `Product #${productId} not found.` },
-      });
-      return;
-    }
-
-    const product = snap.data() as any;
-
-    // Verify seller ownership & active verification status server-side
-    const isOwner = user.isSeller && (product.sellerId === user.sellerId || product.sellerId === user.uid);
-    if (!user.isAdmin && !isOwner) {
-      res.status(403).json({
-        success: false,
-        error: {
-          code: 'FORBIDDEN_SELLER_OWNERSHIP',
-          message: 'You are not authorized to modify another seller’s inventory.',
-        },
-      });
-      return;
-    }
-
-    if (!user.isAdmin) {
-      const sellerErr = await assertVerifiedActiveSeller(user.sellerId || user.uid);
-      if (sellerErr) {
-        res.status(sellerErr.status).json({
-          success: false,
-          error: { code: sellerErr.code, message: sellerErr.message },
-        });
-        return;
+      if (!snap.exists()) {
+        throw new CommerceError('PRODUCT_NOT_FOUND', `Product #${productId} not found.`, 404);
       }
-    }
 
-    if (product.status === 'archived') {
-      res.status(400).json({
-        success: false,
-        error: {
-          code: 'PRODUCT_ARCHIVED',
-          message: 'Archived listings cannot be restocked until restored to draft or active status.',
-        },
+      const product = snap.data() as any;
+
+      const isOwner = user.isSeller && (product.sellerId === user.sellerId || product.sellerId === user.uid);
+      if (!user.isAdmin && !isOwner) {
+        throw new CommerceError(
+          'FORBIDDEN_SELLER_OWNERSHIP',
+          'You are not authorized to modify another seller’s inventory.',
+          403
+        );
+      }
+
+      if (!user.isAdmin) {
+        const sellerErr = await assertVerifiedActiveSeller(user.sellerId || user.uid);
+        if (sellerErr) {
+          throw new CommerceError(sellerErr.code, sellerErr.message, sellerErr.status);
+        }
+      }
+
+      if (product.status === 'archived') {
+        throw new CommerceError(
+          'PRODUCT_ARCHIVED',
+          'Archived listings cannot be restocked until restored to draft or active status.',
+          400
+        );
+      }
+
+      tx.update(prodDocRef, {
+        stock,
+        stockCount: stock,
+        inStock: stock > 0,
+        updatedAt: new Date().toISOString(),
       });
-      return;
-    }
-
-    await updateDoc(prodDocRef, {
-      stock,
-      stockCount: stock,
-      inStock: stock > 0,
-      updatedAt: new Date().toISOString(),
     });
 
     res.json({
@@ -347,7 +357,14 @@ router.patch('/products/:productId/inventory', verifyFirebaseUser, async (req: R
       stock,
       inStock: stock > 0,
     });
-  } catch {
+  } catch (err: any) {
+    if (err instanceof CommerceError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: { code: err.code, message: err.message },
+      });
+      return;
+    }
     res.status(500).json({
       success: false,
       error: { code: 'INVENTORY_UPDATE_FAILED', message: 'Failed to update inventory.' },
@@ -363,7 +380,7 @@ router.patch('/products/:productId/inventory', verifyFirebaseUser, async (req: R
  * - A seller cannot approve or verify their own application.
  * - Records submittedAt, storeName, ownerName, description, businessCountry, businessAddress, productCategories, businessType.
  */
-router.post('/sellers/apply', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/sellers/apply', verifyFirebaseUser, sellerApplyRateLimiter, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
     const {
@@ -378,6 +395,7 @@ router.post('/sellers/apply', verifyFirebaseUser, async (req: Request, res: Resp
       websiteUrl,
       documents,
       logo,
+      idempotencyKey,
     } = req.body;
 
     if (!storeName || typeof storeName !== 'string' || storeName.trim().length === 0) {
@@ -396,25 +414,12 @@ router.post('/sellers/apply', verifyFirebaseUser, async (req: Request, res: Resp
       return;
     }
 
+    const headerIdem = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : '';
+    const bodyIdem = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    const effectiveIdemKey = (headerIdem || bodyIdem).slice(0, 160);
+    const idemDocId = effectiveIdemKey ? `seller_apply_${user.uid}_${effectiveIdemKey}` : '';
+
     const sellerId = user.uid;
-    const sellerRef = doc(db, 'sellers', sellerId);
-    let initialCreatedAt = new Date().toISOString();
-
-    const existingSnap = await getDoc(sellerRef);
-    if (existingSnap.exists()) {
-      const existing = existingSnap.data() as any;
-      if (existing.verificationStatus === 'verified' || existing.verificationStatus === 'approved') {
-        res.status(400).json({
-          success: false,
-          error: { code: 'ALREADY_VERIFIED', message: 'Seller is already verified.' },
-        });
-        return;
-      }
-      if (existing.createdAt) {
-        initialCreatedAt = existing.createdAt;
-      }
-    }
-
     const now = new Date().toISOString();
     const rawSubmittedOwnerName = typeof ownerName === 'string' ? ownerName.trim() : '';
     const publicOwnerName = sanitizePublicSellerOwnerName(rawSubmittedOwnerName, 'Seller');
@@ -429,87 +434,136 @@ router.post('/sellers/apply', verifyFirebaseUser, async (req: Request, res: Resp
       ? documents.map((d: any) => String(d).trim()).filter(Boolean).slice(0, 20)
       : [];
 
-    // Public /sellers/{sellerId} stores ONLY non-PII storefront summary fields
-    const publicSellerPayload = {
-      sellerId,
-      ownerUid: user.uid,
-      storeName: storeName.trim(),
-      ownerName: publicOwnerName,
-      description: (description || '').trim(),
-      businessCountry: (businessCountry || 'KH').trim().toUpperCase(),
-      productCategories: effectiveCategories,
-      businessType: businessType || 'individual',
-      websiteUrl: (websiteUrl || '').trim(),
-      verificationStatus: 'pending', // NON-NEGOTIABLE: defaults strictly to pending
-      kycStatus: 'PENDING_REVIEW',
-      submittedAt: now,
-      rating: 5.0,
-      logo: logo || 'https://images.unsplash.com/photo-1472851294608-062f824d29cc?w=120',
-      payoutStatus: 'not_configured',
-      createdAt: initialCreatedAt,
-      updatedAt: now,
-    };
+    const txResult = await runTransactionWithRetry(db, async (tx) => {
+      if (idemDocId) {
+        const idemRef = doc(db, 'idempotency_keys', idemDocId);
+        const idemSnap = await tx.get(idemRef);
+        if (idemSnap.exists()) {
+          const idemData = idemSnap.data() as any;
+          if (idemData.uid === user.uid && idemData.seller) {
+            return { publicSellerPayload: idemData.seller, _idempotentReplay: true };
+          }
+        }
+      }
 
-    await setDoc(sellerRef, publicSellerPayload);
+      const sellerRef = doc(db, 'sellers', sellerId);
+      const existingSnap = await tx.get(sellerRef);
+      let initialCreatedAt = now;
+      if (existingSnap.exists()) {
+        const existing = existingSnap.data() as any;
+        if (existing.verificationStatus === 'verified' || existing.verificationStatus === 'approved') {
+          throw new CommerceError('ALREADY_VERIFIED', 'Seller is already verified.', 400);
+        }
+        if (existing.createdAt) {
+          initialCreatedAt = existing.createdAt;
+        }
+      }
+
+      // Public /sellers/{sellerId} stores ONLY non-PII storefront summary fields
+      const publicSellerPayload = {
+        sellerId,
+        ownerUid: user.uid,
+        storeName: storeName.trim(),
+        ownerName: publicOwnerName,
+        description: (description || '').trim(),
+        businessCountry: (businessCountry || 'KH').trim().toUpperCase(),
+        productCategories: effectiveCategories,
+        businessType: businessType || 'individual',
+        websiteUrl: (websiteUrl || '').trim(),
+        verificationStatus: 'pending', // NON-NEGOTIABLE: defaults strictly to pending
+        kycStatus: 'PENDING_REVIEW',
+        submittedAt: now,
+        rating: 5.0,
+        logo: logo || 'https://images.unsplash.com/photo-1472851294608-062f824d29cc?w=120',
+        payoutStatus: 'not_configured',
+        createdAt: initialCreatedAt,
+        updatedAt: now,
+      };
+
+      tx.set(sellerRef, publicSellerPayload);
+      if (idemDocId) {
+        tx.set(doc(db, 'idempotency_keys', idemDocId), {
+          uid: user.uid,
+          route: 'POST /api/commerce/sellers/apply',
+          sellerId,
+          seller: publicSellerPayload,
+          createdAt: now,
+        });
+      }
+
+      return { publicSellerPayload, _idempotentReplay: false };
+    });
+
+    const { publicSellerPayload, _idempotentReplay } = txResult;
 
     // Store private PII & compliance metadata strictly inside /seller_kyc/{uid}
     let kycRecord: any = null;
-    if (effectiveAddress.length >= 5) {
-      kycRecord = await KycService.submitKycApplication(user, {
-        legalFullName: privateLegalFullName,
-        shopName: publicSellerPayload.storeName,
-        countryOfRegistration: publicSellerPayload.businessCountry,
-        residentialOrBusinessAddress: effectiveAddress,
-        contactEmail: effectiveEmail,
-        phoneNumber: effectivePhone,
-        profileType: publicSellerPayload.businessType as any,
-        identityDocumentType:
-          publicSellerPayload.businessType === 'registered_business' ||
-          publicSellerPayload.businessType === 'enterprise'
-            ? 'business_registration'
-            : 'national_id',
-        legacyDocumentRefs: effectiveDocRefs,
-        privacyNoticeAccepted: true,
-      });
+    if (_idempotentReplay) {
+      try {
+        const existingKyc = await KycService.getMyKyc(user);
+        kycRecord = existingKyc.record;
+      } catch {
+        // ignore non-critical enrichment lookup
+      }
     } else {
-      kycRecord = await KycService.upsertPrivateContactFromApplication(user, {
-        legalFullName: privateLegalFullName,
-        shopName: publicSellerPayload.storeName,
-        countryOfRegistration: publicSellerPayload.businessCountry,
-        residentialOrBusinessAddress: effectiveAddress,
-        contactEmail: effectiveEmail,
-        phoneNumber: effectivePhone,
-        profileType: publicSellerPayload.businessType as any,
-        legacyDocumentRefs: effectiveDocRefs,
-      });
-    }
-
-    // Persist admin notification for platform governance
-    try {
-      const adminNotifRef = doc(db, 'admin_notifications', `seller_app_${sellerId}`);
-      await setDoc(
-        adminNotifRef,
-        {
-          id: `seller_app_${sellerId}`,
-          type: 'seller_application',
-          title: 'New Seller Application Received',
-          message: `${publicSellerPayload.storeName} applied by ${publicOwnerName}`,
-          applicantUid: user.uid,
-          applicantName: publicOwnerName,
+      if (effectiveAddress.length >= 5) {
+        kycRecord = await KycService.submitKycApplication(user, {
+          legalFullName: privateLegalFullName,
           shopName: publicSellerPayload.storeName,
-          read: false,
-          createdAt: now,
-          link: '/admin',
-        },
-        { merge: true }
-      );
-    } catch (notifErr: any) {
-      console.warn('[CommerceRoutes] Admin notification note:', notifErr?.message);
+          countryOfRegistration: publicSellerPayload.businessCountry,
+          residentialOrBusinessAddress: effectiveAddress,
+          contactEmail: effectiveEmail,
+          phoneNumber: effectivePhone,
+          profileType: publicSellerPayload.businessType as any,
+          identityDocumentType:
+            publicSellerPayload.businessType === 'registered_business' ||
+            publicSellerPayload.businessType === 'enterprise'
+              ? 'business_registration'
+              : 'national_id',
+          legacyDocumentRefs: effectiveDocRefs,
+          privacyNoticeAccepted: true,
+        });
+      } else {
+        kycRecord = await KycService.upsertPrivateContactFromApplication(user, {
+          legalFullName: privateLegalFullName,
+          shopName: publicSellerPayload.storeName,
+          countryOfRegistration: publicSellerPayload.businessCountry,
+          residentialOrBusinessAddress: effectiveAddress,
+          contactEmail: effectiveEmail,
+          phoneNumber: effectivePhone,
+          profileType: publicSellerPayload.businessType as any,
+          legacyDocumentRefs: effectiveDocRefs,
+        });
+      }
+
+      // Persist admin notification for platform governance
+      try {
+        const adminNotifRef = doc(db, 'admin_notifications', `seller_app_${sellerId}`);
+        await setDoc(
+          adminNotifRef,
+          {
+            id: `seller_app_${sellerId}`,
+            type: 'seller_application',
+            title: 'New Seller Application Received',
+            message: `${publicSellerPayload.storeName} applied by ${publicOwnerName}`,
+            applicantUid: user.uid,
+            applicantName: publicOwnerName,
+            shopName: publicSellerPayload.storeName,
+            read: false,
+            createdAt: now,
+            link: '/admin',
+          },
+          { merge: true }
+        );
+      } catch (notifErr: any) {
+        console.warn('[CommerceRoutes] Admin notification note:', notifErr?.message);
+      }
     }
 
     // Owner receives their own non-public contact fields hydrated in the authenticated response
-    res.status(201).json({
+    res.status(_idempotentReplay ? 200 : 201).json({
       success: true,
+      _idempotentReplay,
       seller: {
         ...publicSellerPayload,
         businessAddress: kycRecord?.residentialOrBusinessAddress || '',
@@ -521,7 +575,18 @@ router.post('/sellers/apply', verifyFirebaseUser, async (req: Request, res: Resp
       },
     });
   } catch (err: any) {
-    console.error('[CommerceRoutes] /sellers/apply error:', err?.message || err);
+    if (err instanceof CommerceError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: { code: err.code, message: err.message },
+      });
+      return;
+    }
+    const errCode = String(err?.code || 'SELLER_APPLICATION_FAILED');
+    telemetryService.recordError('seller_apply_failed', err, {
+      errorCode: errCode,
+      projectId: firebaseConfig.projectId,
+    });
     res.status(500).json({
       success: false,
       error: { code: 'SELLER_APPLICATION_FAILED', message: err?.message || 'Failed to submit seller application.' },
@@ -900,7 +965,7 @@ router.patch('/notifications/:notificationId/read', verifyFirebaseUser, async (r
  * - Uses authenticated seller identity (never trusts client-supplied sellerId).
  * - Pending, rejected, expired, or suspended sellers CANNOT publish new products.
  */
-router.post('/products', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/products', verifyFirebaseUser, productMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
 
@@ -967,7 +1032,7 @@ router.post('/products', verifyFirebaseUser, async (req: Request, res: Response)
     }
 
     const v = validation.data;
-    const prodId = `prod_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const prodId = `prod_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     const baseSlug = v.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const uniqueSlug = `${baseSlug || 'product'}-${prodId.slice(-5)}`;
@@ -1032,7 +1097,7 @@ router.post('/products', verifyFirebaseUser, async (req: Request, res: Response)
  * Authenticated verified seller (owner) or admin updates editable product listing fields.
  * Preserves immutable product id, slug, sellerId, rating, reviewCount, and order references.
  */
-router.patch('/products/:productId', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.patch('/products/:productId', verifyFirebaseUser, productMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const { productId } = req.params;
     const user = req.user!;
@@ -1045,76 +1110,69 @@ router.patch('/products/:productId', verifyFirebaseUser, async (req: Request, re
       return;
     }
 
-    const prodDocRef = doc(db, 'products', productId);
-    const snap = await getDoc(prodDocRef);
+    const updatedProduct = await runTransactionWithRetry(db, async (tx) => {
+      const prodDocRef = doc(db, 'products', productId);
+      const snap = await tx.get(prodDocRef);
 
-    if (!snap.exists()) {
-      res.status(404).json({
-        success: false,
-        error: { code: 'PRODUCT_NOT_FOUND', message: `Product #${productId} not found.` },
-      });
-      return;
-    }
-
-    const product = snap.data() as any;
-
-    const isOwner = user.isSeller && (product.sellerId === user.sellerId || product.sellerId === user.uid);
-    if (!user.isAdmin && !isOwner) {
-      res.status(403).json({
-        success: false,
-        error: {
-          code: 'FORBIDDEN_SELLER_OWNERSHIP',
-          message: 'You are not authorized to edit another seller’s product listing.',
-        },
-      });
-      return;
-    }
-
-    if (!user.isAdmin) {
-      const sellerErr = await assertVerifiedActiveSeller(user.sellerId || user.uid);
-      if (sellerErr) {
-        res.status(sellerErr.status).json({
-          success: false,
-          error: { code: sellerErr.code, message: sellerErr.message },
-        });
-        return;
+      if (!snap.exists()) {
+        throw new CommerceError('PRODUCT_NOT_FOUND', `Product #${productId} not found.`, 404);
       }
-    }
 
-    const validation = validateUpdateProductInput(req.body, product);
-    if (!validation.valid || !validation.updates) {
-      res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_PRODUCT_DATA',
-          message: validation.errors.join(' '),
-        },
-      });
-      return;
-    }
+      const product = snap.data() as any;
 
-    const now = new Date().toISOString();
-    const updatePayload: Record<string, any> = {
-      ...validation.updates,
-      updatedAt: now,
-    };
+      const isOwner = user.isSeller && (product.sellerId === user.sellerId || product.sellerId === user.uid);
+      if (!user.isAdmin && !isOwner) {
+        throw new CommerceError(
+          'FORBIDDEN_SELLER_OWNERSHIP',
+          'You are not authorized to edit another seller’s product listing.',
+          403
+        );
+      }
 
-    if (product.status === 'archived' && (updatePayload.status === 'active' || updatePayload.status === 'draft')) {
-      updatePayload.archivedAt = null;
-      updatePayload.archivedBy = null;
-    }
+      if (!user.isAdmin) {
+        const sellerErr = await assertVerifiedActiveSeller(user.sellerId || user.uid);
+        if (sellerErr) {
+          throw new CommerceError(sellerErr.code, sellerErr.message, sellerErr.status);
+        }
+      }
 
-    await updateDoc(prodDocRef, updatePayload);
+      const validation = validateUpdateProductInput(req.body, product);
+      if (!validation.valid || !validation.updates) {
+        throw new CommerceError('INVALID_PRODUCT_DATA', validation.errors.join(' '), 400);
+      }
 
-    res.json({
-      success: true,
-      product: {
+      const now = new Date().toISOString();
+      const updatePayload: Record<string, any> = {
+        ...validation.updates,
+        updatedAt: now,
+      };
+
+      if (product.status === 'archived' && (updatePayload.status === 'active' || updatePayload.status === 'draft')) {
+        updatePayload.archivedAt = null;
+        updatePayload.archivedBy = null;
+      }
+
+      tx.update(prodDocRef, updatePayload);
+
+      return {
         ...product,
         ...updatePayload,
         id: snap.id,
-      },
+      };
     });
-  } catch {
+
+    res.json({
+      success: true,
+      product: updatedProduct,
+    });
+  } catch (err: any) {
+    if (err instanceof CommerceError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: { code: err.code, message: err.message },
+      });
+      return;
+    }
     res.status(500).json({
       success: false,
       error: { code: 'PRODUCT_UPDATE_FAILED', message: 'Failed to update product listing.' },
@@ -1127,7 +1185,7 @@ router.patch('/products/:productId', verifyFirebaseUser, async (req: Request, re
  * Soft-archives a product listing so it cannot appear as active/purchasable on the storefront,
  * while strictly preserving the product document, ID, SKU, and all historical order/ledger references.
  */
-router.post('/products/:productId/archive', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/products/:productId/archive', verifyFirebaseUser, productMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const { productId } = req.params;
     const user = req.user!;
@@ -1140,71 +1198,73 @@ router.post('/products/:productId/archive', verifyFirebaseUser, async (req: Requ
       return;
     }
 
-    const prodDocRef = doc(db, 'products', productId);
-    const snap = await getDoc(prodDocRef);
+    const archiveResult = await runTransactionWithRetry(db, async (tx) => {
+      const prodDocRef = doc(db, 'products', productId);
+      const snap = await tx.get(prodDocRef);
 
-    if (!snap.exists()) {
-      res.status(404).json({
-        success: false,
-        error: { code: 'PRODUCT_NOT_FOUND', message: `Product #${productId} not found.` },
-      });
-      return;
-    }
-
-    const product = snap.data() as any;
-
-    const isOwner = user.isSeller && (product.sellerId === user.sellerId || product.sellerId === user.uid);
-    if (!user.isAdmin && !isOwner) {
-      res.status(403).json({
-        success: false,
-        error: {
-          code: 'FORBIDDEN_SELLER_OWNERSHIP',
-          message: 'You are not authorized to archive another seller’s product listing.',
-        },
-      });
-      return;
-    }
-
-    if (!user.isAdmin) {
-      const sellerErr = await assertVerifiedActiveSeller(user.sellerId || user.uid);
-      if (sellerErr) {
-        res.status(sellerErr.status).json({
-          success: false,
-          error: { code: sellerErr.code, message: sellerErr.message },
-        });
-        return;
+      if (!snap.exists()) {
+        throw new CommerceError('PRODUCT_NOT_FOUND', `Product #${productId} not found.`, 404);
       }
-    }
 
-    if (product.status === 'archived') {
-      res.json({
-        success: true,
-        alreadyArchived: true,
-        product: { ...product, id: snap.id },
-      });
-      return;
-    }
+      const product = snap.data() as any;
 
-    const now = new Date().toISOString();
-    const archiveUpdates = {
-      status: 'archived',
-      inStock: false,
-      archivedAt: now,
-      archivedBy: user.uid,
-      updatedAt: now,
-    };
+      const isOwner = user.isSeller && (product.sellerId === user.sellerId || product.sellerId === user.uid);
+      if (!user.isAdmin && !isOwner) {
+        throw new CommerceError(
+          'FORBIDDEN_SELLER_OWNERSHIP',
+          'You are not authorized to archive another seller’s product listing.',
+          403
+        );
+      }
 
-    await updateDoc(prodDocRef, archiveUpdates);
+      if (!user.isAdmin) {
+        const sellerErr = await assertVerifiedActiveSeller(user.sellerId || user.uid);
+        if (sellerErr) {
+          throw new CommerceError(sellerErr.code, sellerErr.message, sellerErr.status);
+        }
+      }
+
+      if (product.status === 'archived') {
+        return {
+          alreadyArchived: true,
+          product: { ...product, id: snap.id },
+        };
+      }
+
+      const now = new Date().toISOString();
+      const archiveUpdates = {
+        status: 'archived',
+        inStock: false,
+        archivedAt: now,
+        archivedBy: user.uid,
+        updatedAt: now,
+      };
+
+      tx.update(prodDocRef, archiveUpdates);
+
+      return {
+        alreadyArchived: false,
+        product: {
+          ...product,
+          ...archiveUpdates,
+          id: snap.id,
+        },
+      };
+    });
 
     res.json({
       success: true,
-      product: {
-        ...product,
-        ...archiveUpdates,
-        id: snap.id,
-      },
+      ...(archiveResult.alreadyArchived ? { alreadyArchived: true } : {}),
+      product: archiveResult.product,
     });
-  } catch {
+  } catch (err: any) {
+    if (err instanceof CommerceError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: { code: err.code, message: err.message },
+      });
+      return;
+    }
     res.status(500).json({
       success: false,
       error: { code: 'PRODUCT_ARCHIVE_FAILED', message: 'Failed to archive product listing.' },
@@ -1247,7 +1307,7 @@ router.get('/sellers/ledger', verifyFirebaseUser, async (req: Request, res: Resp
  * POST /api/commerce/sellers/payouts/request
  * Seller requests a withdrawal from available cleared earnings.
  */
-router.post('/sellers/payouts/request', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/sellers/payouts/request', verifyFirebaseUser, payoutRequestRateLimiter, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
     const { amount, destination, sellerId, currency } = req.body;
@@ -1434,7 +1494,7 @@ router.post('/admin/settlement/release', verifyFirebaseUser, async (req: Request
  * POST /api/commerce/disputes
  * Customer submits an order dispute for their own order.
  */
-router.post('/disputes', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/disputes', verifyFirebaseUser, disputeRateLimiter, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
     const { orderId, reason, description, evidenceUrls } = req.body;
@@ -1527,7 +1587,7 @@ router.get('/kyc/me', verifyFirebaseUser, async (req: Request, res: Response) =>
  * POST /api/commerce/kyc/submit
  * Submits or resubmits a Seller KYC application (supports individual & business profiles).
  */
-router.post('/kyc/submit', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/kyc/submit', verifyFirebaseUser, kycMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const record = await KycService.submitKycApplication(req.user!, req.body);
     res.status(201).json({ success: true, kyc: record });
@@ -1545,7 +1605,7 @@ router.post('/kyc/submit', verifyFirebaseUser, async (req: Request, res: Respons
  * POST /api/commerce/kyc/documents
  * Uploads a private KYC document (JPEG/PNG/WEBP/PDF <= 5MB) with magic-byte verification.
  */
-router.post('/kyc/documents', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/kyc/documents', verifyFirebaseUser, kycMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const docRecord = await KycService.uploadKycDocument(req.user!, req.body);
     res.status(201).json({ success: true, document: docRecord });
@@ -1561,7 +1621,7 @@ router.post('/kyc/documents', verifyFirebaseUser, async (req: Request, res: Resp
  * POST /api/commerce/kyc/documents/:sellerId/:docId/token
  * Issues a short-lived (5 min) authorized viewing token for private KYC document access.
  */
-router.post('/kyc/documents/:sellerId/:docId/token', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.post('/kyc/documents/:sellerId/:docId/token', verifyFirebaseUser, kycMutationRateLimiter, async (req: Request, res: Response) => {
   try {
     const { sellerId, docId } = req.params;
     const access = await KycService.createDocumentAccessToken(req.user!, sellerId, docId);

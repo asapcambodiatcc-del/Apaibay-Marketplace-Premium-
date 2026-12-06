@@ -94,8 +94,15 @@ assert(
 );
 assert(
   searchPageSrc.includes('useSearchParams') &&
-    searchPageSrc.includes('setSearchParams({ q: searchInput.trim() })'),
-  'SearchPage preserves URL query parameter filtering and form submission'
+    searchPageSrc.includes('setSearchParams({ q: searchInput.trim() })') &&
+    searchPageSrc.includes('[activeQuery]') &&
+    searchPageSrc.includes('pointer-events-none'),
+  'SearchPage preserves URL query parameter filtering, primitive activeQuery sync, and non-blocking Search icon'
+);
+assert(
+  headerSrc.includes('touch-manipulation') &&
+    headerSrc.includes('pointer-events-none'),
+  'Header uses touch-manipulation on input and pointer-events-none on decorative Sparkles icon'
 );
 
 // 3. Server-render HTML attribute inspection for empty and pre-filled queries
@@ -158,16 +165,15 @@ assert(
   'Clear button renders when search input has text'
 );
 
-// 4. Simulation of typing letters + spaces, deleting, replacing, and submitting
-console.log('\n[4/4] Simulating Search State Lifecycle (Type -> Space -> Delete -> Replace -> Submit)...');
+// 4. Simulation of typing multiple queries, spaces, deleting, replacing, and submitting
+console.log('\n[4/4] Simulating Search State Lifecycle (Multiple Queries -> Clear -> Replace -> Submit)...');
 let simulatedHeaderInput = '';
-let submittedQueries: string[] = [];
+const submittedQueries: string[] = [];
 const handleSimulatedHeaderSearch = (q: string) => {
   const trimmed = q.trim();
   submittedQueries.push(trimmed ? `/search?q=${encodeURIComponent(trimmed)}` : '/search');
 };
 
-// Typing letters and spaces character by character
 for (const ch of 'smart watch') {
   simulatedHeaderInput += ch;
 }
@@ -176,27 +182,30 @@ assert(
   'Typing letters and spaces preserves full input string without premature route navigation'
 );
 
-// Deleting and replacing text
-simulatedHeaderInput = simulatedHeaderInput.slice(0, 5); // "smart"
-simulatedHeaderInput += 'phone case';
+simulatedHeaderInput = simulatedHeaderInput.slice(0, 5) + 'phone case';
 assert(
   simulatedHeaderInput === 'smartphone case',
   'Deleting and replacing characters updates search input accurately'
 );
 
-// Submitting via Enter / Search button
 handleSimulatedHeaderSearch(`  ${simulatedHeaderInput}  `);
 assert(
   submittedQueries[0] === '/search?q=smartphone%20case',
   'Submitting trimmed query navigates to /search?q=smartphone%20case'
 );
 
-// Clearing text and submitting empty query
 simulatedHeaderInput = '';
 handleSimulatedHeaderSearch(simulatedHeaderInput);
 assert(
   submittedQueries[1] === '/search',
   'Clearing text and submitting resets cleanly to /search'
+);
+
+simulatedHeaderInput = 'noise cancelling headphones';
+handleSimulatedHeaderSearch(simulatedHeaderInput);
+assert(
+  submittedQueries[2] === '/search?q=noise%20cancelling%20headphones',
+  'Replacing with a second multi-word query submits /search?q=noise%20cancelling%20headphones'
 );
 
 console.log('\n=============================================================================');

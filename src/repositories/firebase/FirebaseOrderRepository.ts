@@ -10,6 +10,7 @@ import {
   onSnapshot,
 } from 'firebase/firestore';
 import { db, auth } from '../../services/firebase/config';
+import { authenticatedFetch, SessionExpiredError } from '../../services/authenticatedFetch';
 import { handleFirestoreError, OperationType } from '../../services/firebase/firestoreErrors';
 import { Order, CartItem } from '../../types';
 import { OrderRepository } from '../OrderRepository';
@@ -40,9 +41,8 @@ export class FirebaseOrderRepository implements OrderRepository {
 
     if (current) {
       try {
-        const token = await current.getIdToken();
-        const res = await fetch('/api/commerce/orders', {
-          headers: { Authorization: `Bearer ${token}` },
+        const res = await authenticatedFetch('/api/commerce/orders', {
+          dispatchSessionEvent: false,
         });
         const body = await res.json();
         if (res.ok && body.success && Array.isArray(body.orders)) {
@@ -72,9 +72,8 @@ export class FirebaseOrderRepository implements OrderRepository {
 
     if (current) {
       try {
-        const token = await current.getIdToken();
-        const res = await fetch(`/api/commerce/orders/${encodeURIComponent(id)}`, {
-          headers: { Authorization: `Bearer ${token}` },
+        const res = await authenticatedFetch(`/api/commerce/orders/${encodeURIComponent(id)}`, {
+          dispatchSessionEvent: false,
         });
         const body = await res.json();
         if (res.ok && body.success && body.order) {
@@ -91,18 +90,21 @@ export class FirebaseOrderRepository implements OrderRepository {
   async create(orderData: Omit<Order, 'id'>): Promise<Order> {
     const current = auth.currentUser;
     if (!current) {
-      throw new Error('You must be signed in to complete your purchase securely.');
+      throw new SessionExpiredError('Please sign in to complete your purchase securely.', 'MISSING_TOKEN');
     }
 
-    const token = await current.getIdToken();
-    const idempotencyKey = `idemp_${current.uid}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const providedKey = typeof (orderData as any).idempotencyKey === 'string' && (orderData as any).idempotencyKey.trim()
+      ? (orderData as any).idempotencyKey.trim()
+      : undefined;
+    const idempotencyKey = providedKey || `idemp_${current.uid}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
-    const response = await fetch('/api/commerce/orders', {
+    const response = await authenticatedFetch('/api/commerce/orders', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
+        'Idempotency-Key': idempotencyKey,
       },
+      idempotentRetry: true,
       body: JSON.stringify({
         items: orderData.items.map((item) => ({
           productId: item.product.id,

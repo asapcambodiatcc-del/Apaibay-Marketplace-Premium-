@@ -1,8 +1,8 @@
+import crypto from 'crypto';
 import {
   db,
   doc,
-  getDoc,
-  runTransaction,
+  runTransactionWithRetry,
 } from '../repositories/serverFirestore';
 import { ServerProductRepository } from '../repositories/serverProductRepository';
 import { calculateAuthoritativeShipping } from './shippingService';
@@ -121,32 +121,14 @@ export class OrderService {
   }
 
   /**
-   * Places an order atomically with stock verification, inventory decrement,
-   * price snapshots, and idempotency protection.
+   * Places an order atomically with transactional idempotency checking,
+   * stock verification, inventory decrement, and price snapshots.
    */
   static async createOrderAtomically(
     input: CreateOrderRequest,
     user: AuthenticatedUser
   ): Promise<any> {
-    // 1. Idempotency check: Look up existing key to prevent double charge or duplicate decrement
-    if (input.idempotencyKey) {
-      const idempRef = doc(db, 'idempotency_keys', input.idempotencyKey);
-      const idempSnap = await getDoc(idempRef);
-      if (idempSnap.exists()) {
-        const data = idempSnap.data();
-        const existingOrderRef = doc(db, 'orders', data.orderId);
-        const orderSnap = await getDoc(existingOrderRef);
-        if (orderSnap.exists()) {
-          return {
-            id: orderSnap.id,
-            ...orderSnap.data(),
-            _idempotentReplay: true,
-          };
-        }
-      }
-    }
-
-    // 2. Pre-verify canonical products exist
+    // 1. Pre-verify canonical products exist
     const uniqueProductIds = Array.from(new Set(input.items.map((i) => i.productId)));
     const productMap = new Map<string, Product>();
 
@@ -166,19 +148,45 @@ export class OrderService {
       productMap.set(pid, canonical);
     }
 
-    // 3. Aggregate requested quantities per product to catch duplicates in items array
+    // 2. Aggregate requested quantities per product to catch duplicates in items array
     const requestedQuantities = new Map<string, number>();
     for (const item of input.items) {
       const current = requestedQuantities.get(item.productId) || 0;
       requestedQuantities.set(item.productId, current + item.quantity);
     }
 
-    // 4. Atomic Firestore Transaction: Read stock, validate, decrement, write order
-    const orderId = `ORD-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-    const nowIso = new Date().toISOString();
+    // 3. Atomic Firestore Transaction with contention retry:
+    //    Idempotency lookup + stock check + decrement + order write + idempotency write
+    const createdOrReplayed = await runTransactionWithRetry(db, async (transaction) => {
+      // Step A1: Transactional Idempotency check (prevents concurrent duplicate order creation)
+      if (input.idempotencyKey) {
+        const idempRef = doc(db, 'idempotency_keys', input.idempotencyKey);
+        const idempSnap = await transaction.get(idempRef);
+        if (idempSnap.exists()) {
+          const idempData = idempSnap.data();
+          const boundUid = idempData?.customerUid || idempData?.userId;
+          if (boundUid && boundUid !== user.uid && !user.isAdmin) {
+            throw new CommerceError(
+              'IDEMPOTENCY_KEY_MISUSE',
+              'Idempotency key belongs to another user account.',
+              403
+            );
+          }
+          if (idempData?.orderId) {
+            const existingOrderRef = doc(db, 'orders', idempData.orderId);
+            const orderSnap = await transaction.get(existingOrderRef);
+            if (orderSnap.exists()) {
+              return {
+                id: orderSnap.id,
+                ...orderSnap.data(),
+                _idempotentReplay: true,
+              };
+            }
+          }
+        }
+      }
 
-    const createdOrder = await runTransaction(db, async (transaction) => {
-      // Step A: Read live stock inside transaction
+      // Step A2: Read live stock inside transaction (all reads before writes)
       const liveStockMap = new Map<string, number>();
 
       for (const pid of uniqueProductIds) {
@@ -249,6 +257,10 @@ export class OrderService {
       const discount = coupon.discount;
       const total = Math.max(0, parseFloat((authoritativeSubtotal + shipping.fee - discount).toFixed(2)));
 
+      // Generate collision-resistant order ID inside attempt
+      const orderId = `ORD-${Date.now().toString().slice(-6)}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const nowIso = new Date().toISOString();
+
       // Step D: Decrement stock for each product
       for (const pid of uniqueProductIds) {
         const prodRef = doc(db, 'products', pid);
@@ -260,7 +272,7 @@ export class OrderService {
           stock: newStock,
           stockCount: newStock,
           inStock: newStock > 0,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         });
       }
 
@@ -305,22 +317,24 @@ export class OrderService {
 
       transaction.set(orderDocRef, orderPayload);
 
-      // Step F: Save idempotency key if present
+      // Step F: Save idempotency key atomically inside transaction
       if (input.idempotencyKey) {
         const idempRef = doc(db, 'idempotency_keys', input.idempotencyKey);
         transaction.set(idempRef, {
           orderId,
           customerUid: user.uid,
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
         });
       }
 
       return orderPayload;
     });
 
-    // Record server-authoritative commission ledger entries idempotently
-    await SellerLedgerService.recordOrderCommissions(createdOrder);
+    // Record server-authoritative commission ledger entries idempotently on fresh creation
+    if (!createdOrReplayed?._idempotentReplay) {
+      await SellerLedgerService.recordOrderCommissions(createdOrReplayed);
+    }
 
-    return createdOrder;
+    return createdOrReplayed;
   }
 }

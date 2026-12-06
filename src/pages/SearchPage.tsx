@@ -47,6 +47,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   const { isInWishlist, toggleWishlist } = useWishlist();
 
   const initialQuery = searchParams.get('q') || '';
+  const activeQuery = searchParams.get('q') || '';
   const [searchInput, setSearchInput] = useState(initialQuery);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedBrand, setSelectedBrand] = useState<string>('all');
@@ -56,12 +57,10 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   const [inStockOnly, setInStockOnly] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<'featured' | 'price-asc' | 'price-desc' | 'rating' | 'newest'>('featured');
 
-  // Synchronize local input if URL query changes
+  // Synchronize local input only when active URL query string changes
   useEffect(() => {
-    setSearchInput(searchParams.get('q') || '');
-  }, [searchParams]);
-
-  const activeQuery = searchParams.get('q') || '';
+    setSearchInput(activeQuery);
+  }, [activeQuery]);
 
   // Get available brands
   const availableBrands = useMemo(() => {
@@ -178,13 +177,14 @@ export const SearchPage: React.FC<SearchPageProps> = ({
         <form onSubmit={handleSearchSubmit} className="flex gap-2 max-w-2xl">
           <div className="relative flex-1">
             <input
-              type="text"
+              type="search"
+              enterKeyHint="search"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               placeholder={t('search.placeholder', 'Search millions of products, brands, and deals...')}
-              className="w-full py-3 pl-10 pr-4 rounded-2xl bg-white/10 text-white placeholder-slate-400 border border-white/20 focus:outline-none focus:ring-2 focus:ring-[#ff6a00] text-sm"
+              className="w-full py-3 pl-10 pr-4 rounded-2xl bg-white/10 text-white placeholder-slate-400 border border-white/20 focus:outline-none focus:ring-2 focus:ring-[#ff6a00] text-base sm:text-sm touch-manipulation [&::-webkit-search-cancel-button]:hidden"
             />
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5 pointer-events-none" />
           </div>
           <button
             type="submit"

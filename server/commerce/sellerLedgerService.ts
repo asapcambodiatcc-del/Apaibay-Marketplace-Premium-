@@ -9,6 +9,7 @@ import {
   query,
   where,
   runTransaction,
+  runTransactionWithRetry,
   isTestInMemoryMode,
   clearServerFirestoreTestStore,
 } from '../repositories/serverFirestore';
@@ -1135,7 +1136,7 @@ export class SellerLedgerService {
       const maskedNumber = maskAccountNumber(destination.accountNumber, destination.method);
 
       // Cross-instance distributed atomic reservation via Firestore transaction on seller sentinel + payout/ledger queries
-      const createdPayout = await runTransaction(db, async (tx) => {
+      const createdPayout = await runTransactionWithRetry(db, async (tx) => {
         const sellerRef = doc(db, 'sellers', sellerId);
         await tx.get(sellerRef); // Reads /sellers/{sellerId} to enforce cross-instance optimistic concurrency lock
 
@@ -1380,7 +1381,7 @@ export class SellerLedgerService {
       throw new Error(`Unsupported payout action: ${action}`);
     }
 
-    const { payout, prevStatus } = await runTransaction(db, async (tx) => {
+    const { payout, prevStatus } = await runTransactionWithRetry(db, async (tx) => {
       const payoutRef = doc(db, SELLER_PAYOUTS_COLLECTION, payoutId);
       const snap = await tx.get(payoutRef);
       const existing = snap.exists()
@@ -1516,7 +1517,7 @@ export class SellerLedgerService {
       }
     }
 
-    const payout = await runTransaction(db, async (tx) => {
+    const payout = await runTransactionWithRetry(db, async (tx) => {
       const payoutRef = doc(db, SELLER_PAYOUTS_COLLECTION, payoutId);
       const snap = await tx.get(payoutRef);
       const existing = snap.exists()

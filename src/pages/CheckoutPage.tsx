@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useCart } from '../context/CartContext';
@@ -7,6 +7,7 @@ import { orderRepository } from '../repositories';
 import { Order } from '../types';
 import { PaymentMethodType, PaymentActionRequired } from '../types/payment';
 import { PaymentClient } from '../services/paymentClient';
+import { isSessionExpiredError } from '../services/authenticatedFetch';
 import { CryptoCheckoutModal } from '../components/CryptoCheckoutModal';
 import {
   ShieldCheck,
@@ -81,24 +82,37 @@ interface CheckoutPageProps {
   onShowToast: (msg: string, type?: 'success' | 'info' | 'error') => void;
 }
 
+const CHECKOUT_DRAFT_STORAGE_KEY = 'apaibay_checkout_draft_v1';
+
 export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
   const { t } = useLanguage();
   const navigate = useNavigate();
   const { cart, subtotal, clearCart } = useCart();
-  const { user, openAuthModal } = useAuth();
+  const { user, requestReauth } = useAuth();
+
+  const initialDraft = (() => {
+    try {
+      const raw = sessionStorage.getItem(CHECKOUT_DRAFT_STORAGE_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, any>) : null;
+    } catch {
+      return null;
+    }
+  })();
 
   // STEP 1 — SHIPPING INFORMATION
-  const [fullName, setFullName] = useState(user?.name || 'Jane Doe');
-  const [phone, setPhone] = useState('+855 76 223 5113');
-  const [country, setCountry] = useState('Cambodia');
-  const [provinceCity, setProvinceCity] = useState('Phnom Penh');
-  const [district, setDistrict] = useState('Chamkarmon');
-  const [street, setStreet] = useState('100 Norodom Boulevard');
-  const [deliveryNotes, setDeliveryNotes] = useState('');
+  const [fullName, setFullName] = useState(initialDraft?.fullName || user?.name || 'Jane Doe');
+  const [phone, setPhone] = useState(initialDraft?.phone || '+855 76 223 5113');
+  const [country, setCountry] = useState(initialDraft?.country || 'Cambodia');
+  const [provinceCity, setProvinceCity] = useState(initialDraft?.provinceCity || 'Phnom Penh');
+  const [district, setDistrict] = useState(initialDraft?.district || 'Chamkarmon');
+  const [street, setStreet] = useState(initialDraft?.street || '100 Norodom Boulevard');
+  const [deliveryNotes, setDeliveryNotes] = useState(initialDraft?.deliveryNotes || '');
 
   // STEP 2 — TRADITIONAL PAYMENT METHOD
   // Options: 'aba_payway' | 'khqr' | 'mastercard' | 'visa' | 'wing' | 'wing_bank'
-  const [traditionalMethod, setTraditionalMethod] = useState<'aba_payway' | 'khqr' | 'mastercard' | 'visa' | 'wing' | 'wing_bank'>('visa');
+  const [traditionalMethod, setTraditionalMethod] = useState<'aba_payway' | 'khqr' | 'mastercard' | 'visa' | 'wing' | 'wing_bank'>(
+    initialDraft?.traditionalMethod || 'visa'
+  );
   const [cardNumber, setCardNumber] = useState('•••• •••• •••• 4242');
   const [cardExp, setCardExp] = useState('12/28');
   const [cardCvc, setCardCvc] = useState('123');
@@ -108,10 +122,47 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Sync user details if user signs in during checkout
+  const cartSignature = cart.map((i) => `${i.product.id}:${i.quantity}:${i.selectedColor || ''}:${i.selectedSize || ''}`).join('|');
+  const checkoutAttemptKeyRef = useRef<string | null>(initialDraft?.attemptKey || null);
+  const lastCartSignatureRef = useRef<string>(initialDraft?.cartSignature || cartSignature);
+  const pendingOrderIdRef = useRef<string | null>(initialDraft?.pendingOrderId || null);
+
   useEffect(() => {
-    if (user) {
-      if (user.name) setFullName(user.name);
+    if (lastCartSignatureRef.current !== cartSignature) {
+      lastCartSignatureRef.current = cartSignature;
+      checkoutAttemptKeyRef.current = null;
+      pendingOrderIdRef.current = null;
+    }
+  }, [cartSignature]);
+
+  // Persist non-sensitive shipping/method draft in sessionStorage (never stores card numbers or CVV)
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        CHECKOUT_DRAFT_STORAGE_KEY,
+        JSON.stringify({
+          fullName,
+          phone,
+          country,
+          provinceCity,
+          district,
+          street,
+          deliveryNotes,
+          traditionalMethod,
+          attemptKey: checkoutAttemptKeyRef.current,
+          cartSignature,
+          pendingOrderId: pendingOrderIdRef.current,
+        })
+      );
+    } catch {
+      // ignore storage quota
+    }
+  }, [fullName, phone, country, provinceCity, district, street, deliveryNotes, traditionalMethod, cartSignature]);
+
+  // Sync user details if user signs in during checkout without overwriting edited form values
+  useEffect(() => {
+    if (user?.name) {
+      setFullName((prev) => (!prev || prev === 'Jane Doe' ? user.name! : prev));
     }
   }, [user]);
 
@@ -176,15 +227,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
     return true;
   };
 
-  // Helper to create an order in Firestore
+  // Helper to create an order in Firestore with a stable idempotency key per checkout attempt
   const buildAndCreateOrder = async (payMethod: string): Promise<Order> => {
-    if (!user) {
-      onShowToast('Please sign in to complete your checkout securely.', 'info');
-      openAuthModal('login');
-      throw new Error('Authentication required');
+    if (!checkoutAttemptKeyRef.current) {
+      checkoutAttemptKeyRef.current = `idemp_ord_${user?.uid || 'guest'}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     }
 
-    const orderData: Omit<Order, 'id'> = {
+    const orderData: Omit<Order, 'id'> & { idempotencyKey?: string } = {
       date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
       items: [...cart],
       total,
@@ -208,15 +257,24 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
       trackingNumber: '',
       carrier: 'FedEx Priority Global',
       estimatedDelivery: '3 - 5 business days',
+      idempotencyKey: checkoutAttemptKeyRef.current,
     };
 
-    return await orderRepository.create(orderData);
+    const created = await orderRepository.create(orderData);
+    pendingOrderIdRef.current = created.id;
+    return created;
   };
 
-  // Traditional Payment Submission Handler
-  const handlePlaceTraditionalOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeTraditionalCheckout = async () => {
     if (!validateShippingFields()) return;
+
+    if (!user) {
+      onShowToast('Please sign in to complete your checkout securely. Your shipping details are saved.', 'info');
+      requestReauth('Sign in to complete your order—your shipping and payment selections are saved.', () =>
+        executeTraditionalCheckout()
+      );
+      return;
+    }
 
     setIsSubmitting(true);
     setPaymentError(null);
@@ -243,15 +301,17 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
         brandName = 'VISA';
       }
 
-      // 1. Create Order
-      const createdOrder = await buildAndCreateOrder(resolvedMethod);
+      // 1. Create Order (or reuse already created orderId via idempotency)
+      const orderId = pendingOrderIdRef.current
+        ? pendingOrderIdRef.current
+        : (await buildAndCreateOrder(resolvedMethod)).id;
 
-      // 2. Initialize Authoritative Payment Intent
-      const idempotencyKey = `idemp_pay_${createdOrder.id}_${Date.now()}`;
+      // 2. Initialize Authoritative Payment Intent with deterministic order-bound idempotency key
+      const paymentIdempotencyKey = `idemp_pay_${orderId}_${resolvedMethod}`;
       const intent = await PaymentClient.createIntent({
-        orderId: createdOrder.id,
+        orderId,
         methodType: resolvedMethod,
-        idempotencyKey,
+        idempotencyKey: paymentIdempotencyKey,
       });
 
       // 3. Confirm / Process Sandbox Payment
@@ -265,13 +325,20 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
       });
 
       if (confirmResult.status === 'paid') {
+        pendingOrderIdRef.current = null;
+        checkoutAttemptKeyRef.current = null;
+        try {
+          sessionStorage.removeItem(CHECKOUT_DRAFT_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
         clearCart();
-        onShowToast(`Payment confirmed! Order #${createdOrder.id} placed successfully.`, 'success');
-        navigate(`/orders/${createdOrder.id}`);
+        onShowToast(`Payment confirmed! Order #${orderId} placed successfully.`, 'success');
+        navigate(`/orders/${orderId}`);
       } else if (confirmResult.status === 'requires_action' && confirmResult.payment.actionRequired) {
         setActiveChallenge({
           intentId: intent.id,
-          orderId: createdOrder.id,
+          orderId,
           actionRequired: confirmResult.payment.actionRequired,
         });
       } else if (confirmResult.status === 'failed') {
@@ -279,32 +346,46 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
           code: confirmResult.payment.failure?.code || 'PAYMENT_FAILED',
           message: confirmResult.payment.failure?.message || 'Payment simulation failed.',
           retryable: confirmResult.payment.failure?.retryable ?? true,
-          orderId: createdOrder.id,
+          orderId,
         });
         onShowToast('Payment was not approved. You can retry with a different test scenario.', 'error');
       }
     } catch (err: any) {
-      if (err.message !== 'Authentication required') {
-        setPaymentError({
-          code: 'CHECKOUT_ERROR',
-          message: err?.message || 'Failed to complete order. Please try again.',
-          retryable: true,
-        });
-        onShowToast(err?.message || 'Failed to place order. Please try again.', 'error');
+      if (isSessionExpiredError(err)) {
+        onShowToast('Your session expired. Sign in again—your order draft is saved and will resume safely.', 'info');
+        requestReauth(
+          'Your session expired during checkout. Sign in again to safely resume payment without duplicating your order.',
+          () => executeTraditionalCheckout()
+        );
+        return;
       }
+      setPaymentError({
+        code: 'CHECKOUT_ERROR',
+        message: err?.message || 'Failed to complete order. Please try again.',
+        retryable: true,
+      });
+      onShowToast(err?.message || 'Failed to place order. Please try again.', 'error');
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  // Traditional Payment Submission Handler
+  const handlePlaceTraditionalOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeTraditionalCheckout();
+  };
+
   // Open dedicated crypto payment interface
   const handleOpenCryptoCheckout = () => {
-    if (!user) {
-      onShowToast('Please sign in to proceed with cryptocurrency checkout.', 'info');
-      openAuthModal('login');
+    if (!validateShippingFields()) {
       return;
     }
-    if (!validateShippingFields()) {
+    if (!user) {
+      onShowToast('Please sign in to proceed with cryptocurrency checkout. Your shipping details are saved.', 'info');
+      requestReauth('Sign in to continue with cryptocurrency checkout—your shipping details are preserved.', () => {
+        setIsCryptoModalOpen(true);
+      });
       return;
     }
     setIsCryptoModalOpen(true);
@@ -329,6 +410,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
 
       if (res.status === 'paid') {
         const orderId = activeChallenge.orderId;
+        pendingOrderIdRef.current = null;
+        checkoutAttemptKeyRef.current = null;
+        try {
+          sessionStorage.removeItem(CHECKOUT_DRAFT_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
         setActiveChallenge(null);
         clearCart();
         onShowToast(`3DS challenge verified! Order #${orderId} confirmed.`, 'success');
@@ -344,6 +432,13 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ onShowToast }) => {
         });
       }
     } catch (err: any) {
+      if (isSessionExpiredError(err)) {
+        onShowToast('Your session expired. Sign in again to finish 3D Secure verification.', 'info');
+        requestReauth('Sign in again to finish verifying your 3D Secure payment.', () =>
+          handleCompleteChallenge(outcome)
+        );
+        return;
+      }
       onShowToast(err?.message || 'Failed to complete challenge', 'error');
     } finally {
       setIsSubmitting(false);

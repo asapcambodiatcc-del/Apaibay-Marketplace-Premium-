@@ -61,20 +61,106 @@ export function resolveAppEnvironment(env: NodeJS.ProcessEnv = process.env): {
   return { appEnv: 'development' };
 }
 
+export function parseServiceAccountCredentialJson(rawInput: string): {
+  valid: boolean;
+  parsed?: Record<string, any>;
+  error?: string;
+} {
+  try {
+    let candidate = (rawInput || '').trim();
+    if (!candidate) {
+      return { valid: false, error: 'Service account JSON is empty.' };
+    }
+
+    // 1. Handle accidental outer matching single or double quotes from UI/env copy-paste,
+    //    or double-JSON-stringified service account strings ("{\"type\":...}").
+    if (
+      (candidate.startsWith('"') && candidate.endsWith('"')) ||
+      (candidate.startsWith("'") && candidate.endsWith("'"))
+    ) {
+      if (candidate.startsWith('"')) {
+        try {
+          const unwrapped = JSON.parse(candidate);
+          if (typeof unwrapped === 'string' && unwrapped.trim()) {
+            candidate = unwrapped.trim();
+          }
+        } catch {
+          // Not a valid JSON string literal; strip matching outer quotes safely if inner starts with '{'
+          const inner = candidate.slice(1, -1).trim();
+          if (inner.startsWith('{')) {
+            candidate = inner;
+          }
+        }
+      } else {
+        const inner = candidate.slice(1, -1).trim();
+        if (inner.startsWith('{')) {
+          candidate = inner;
+        }
+      }
+    }
+
+    // 2. If not raw JSON object yet, attempt strict base64 decoding
+    let jsonText = candidate;
+    if (!jsonText.startsWith('{')) {
+      const compact = candidate.replace(/\s+/g, '');
+      if (!/^[A-Za-z0-9+/=_-]+$/.test(compact) || compact.length < 16) {
+        return {
+          valid: false,
+          error:
+            'Service account value must be raw JSON starting with "{" or valid base64-encoded service account JSON (remove surrounding quotes or extra text).',
+        };
+      }
+      const normalizedB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
+      const decoded = Buffer.from(normalizedB64, 'base64').toString('utf8').trim();
+      if (!decoded.startsWith('{')) {
+        return {
+          valid: false,
+          error:
+            'Base64-decoded service account value does not start with "{". Verify FIREBASE_SERVICE_ACCOUNT_JSON is not truncated, quoted, or corrupted.',
+        };
+      }
+      jsonText = decoded;
+    }
+
+    const parsed = JSON.parse(jsonText);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.private_key === 'string' &&
+      !parsed.private_key.includes('\n') &&
+      parsed.private_key.includes('\\n')
+    ) {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    }
+
+    if (
+      parsed &&
+      typeof parsed.project_id === 'string' &&
+      parsed.project_id.trim() &&
+      typeof parsed.private_key === 'string' &&
+      parsed.private_key.includes('BEGIN') &&
+      typeof parsed.client_email === 'string' &&
+      parsed.client_email.includes('@')
+    ) {
+      return { valid: true, parsed };
+    }
+    return {
+      valid: false,
+      error: 'Service account JSON is missing required fields (project_id, private_key, client_email).',
+    };
+  } catch (err: any) {
+    return { valid: false, error: `Invalid service account JSON: ${err?.message || 'parse error'}` };
+  }
+}
+
 export function extractCredentialProjectId(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const rawJson = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   if (rawJson) {
-    try {
-      const decoded = rawJson.startsWith('{')
-        ? rawJson
-        : Buffer.from(rawJson, 'base64').toString('utf8');
-      const parsed = JSON.parse(decoded);
-      if (parsed && typeof parsed.project_id === 'string' && parsed.project_id.trim()) {
-        return parsed.project_id.trim();
-      }
-    } catch {
-      return undefined;
+    const parsed = parseServiceAccountCredentialJson(rawJson);
+    if (parsed.valid && typeof parsed.parsed?.project_id === 'string') {
+      return parsed.parsed.project_id.trim();
     }
+    return undefined;
   }
 
   const credsPath = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();

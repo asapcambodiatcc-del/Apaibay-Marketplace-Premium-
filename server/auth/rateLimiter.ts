@@ -1,54 +1,69 @@
 import { Request, Response, NextFunction } from 'express';
+import { telemetryService } from '../monitoring/telemetryService';
 
 interface RateLimitRecord {
   timestamps: number[];
 }
 
-const ipBuckets = new Map<string, RateLimitRecord>();
+const rateBuckets = new Map<string, RateLimitRecord>();
 
 // Clean up stale buckets every 5 minutes to prevent memory leaks
 setInterval(() => {
   const cutoff = Date.now() - 300000;
-  for (const [key, record] of ipBuckets.entries()) {
+  for (const [key, record] of rateBuckets.entries()) {
     record.timestamps = record.timestamps.filter((t) => t > cutoff);
     if (record.timestamps.length === 0) {
-      ipBuckets.delete(key);
+      rateBuckets.delete(key);
     }
   }
 }, 300000).unref();
 
+export function resetRateLimiterBucketsForTesting(): void {
+  if (process.env.NODE_ENV === 'test') {
+    rateBuckets.clear();
+  }
+}
+
 /**
  * In-memory sliding window rate limiter middleware.
- * Prevents enumeration, brute-force attacks, and denial-of-service on sensitive endpoints.
- *
- * Architectural limitation: State is stored in process memory (`Map`), so limits are
- * enforced per running Node.js instance. Under multi-instance Cloud Run or Render auto-scaling,
- * limits are not shared globally across instances without an external shared store (e.g., Redis).
+ * Scope: State is held in memory per running Node.js instance (for multi-instance
+ * horizontal production scaling across Cloud Run / Render replicas, replace or back
+ * `rateBuckets` with a shared Redis store).
+ * Supports per-authenticated-user scoping (`user-or-ip`) to prevent legitimate
+ * concurrent users behind shared mobile carrier NAT IPs from blocking each other.
  */
 export function createRateLimiter(options: {
   windowMs?: number;
   maxRequests?: number;
   keyPrefix?: string;
+  keyStrategy?: 'user-or-ip' | 'ip';
+  enforceInTest?: boolean;
 }) {
   const windowMs = options.windowMs || 60000;
   const maxRequests = options.maxRequests || 60;
   const keyPrefix = options.keyPrefix || 'rl';
+  const keyStrategy = options.keyStrategy || 'user-or-ip';
+  const enforceInTest = options.enforceInTest === true;
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    // Bypass in test mode for automated test suites
-    if (process.env.NODE_ENV === 'test') {
+    // Bypass in test mode unless explicitly testing rate-limiting
+    if (process.env.NODE_ENV === 'test' && !enforceInTest) {
       return next();
     }
 
-    const identifier = req.user?.uid || req.ip || req.socket.remoteAddress || 'unknown';
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const identifier =
+      keyStrategy === 'user-or-ip' && req.user?.uid
+        ? `uid:${req.user.uid}`
+        : `ip:${clientIp}`;
     const bucketKey = `${keyPrefix}:${identifier}`;
     const now = Date.now();
     const windowStart = now - windowMs;
 
-    let record = ipBuckets.get(bucketKey);
+    let record = rateBuckets.get(bucketKey);
     if (!record) {
       record = { timestamps: [] };
-      ipBuckets.set(bucketKey, record);
+      rateBuckets.set(bucketKey, record);
     }
 
     // Filter to requests within current window
@@ -56,7 +71,8 @@ export function createRateLimiter(options: {
 
     if (record.timestamps.length >= maxRequests) {
       const oldest = record.timestamps[0];
-      const retryAfterSec = Math.ceil((oldest + windowMs - now) / 1000);
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      telemetryService.recordRateLimit(req.originalUrl || req.path || '/', keyPrefix);
       res.setHeader('Retry-After', retryAfterSec);
       res.status(429).json({
         success: false,

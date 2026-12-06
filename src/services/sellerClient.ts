@@ -1,5 +1,6 @@
 import { auth, db } from './firebase/config';
 import { doc, getDoc, collection, getDocs } from 'firebase/firestore';
+import { authenticatedFetch, isSessionExpiredError } from './authenticatedFetch';
 import {
   Seller,
   SellerLedgerEntry,
@@ -33,17 +34,6 @@ export interface SellerProductPayload {
 }
 
 export class SellerClient {
-  private static async getAuthHeaders(): Promise<Record<string, string>> {
-    const user = auth.currentUser;
-    if (!user) {
-      throw new Error('Authentication required.');
-    }
-    const token = await user.getIdToken();
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    };
-  }
 
   /**
    * Submits a new seller application with default 'pending' status.
@@ -62,6 +52,7 @@ export class SellerClient {
     websiteUrl?: string;
     documents?: string[];
     logo?: string;
+    idempotencyKey?: string;
   }): Promise<Seller> {
     const user = auth.currentUser;
     if (!user) {
@@ -76,10 +67,15 @@ export class SellerClient {
       throw new Error('Store name must not exceed 150 characters.');
     }
 
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/sellers/apply', {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (payload.idempotencyKey) {
+      headers['Idempotency-Key'] = payload.idempotencyKey;
+    }
+
+    const res = await authenticatedFetch('/api/commerce/sellers/apply', {
       method: 'POST',
       headers,
+      idempotentRetry: Boolean(payload.idempotencyKey),
       body: JSON.stringify({
         storeName: payload.storeName.trim(),
         ownerName: (() => {
@@ -105,6 +101,7 @@ export class SellerClient {
           phone: payload.contactInfo?.phone || '',
           address: payload.businessAddress || payload.contactInfo?.address || '',
         },
+        ...(payload.idempotencyKey ? { idempotencyKey: payload.idempotencyKey } : {}),
       }),
     });
 
@@ -125,14 +122,17 @@ export class SellerClient {
 
     // 1. Authoritative backend API (combines public /sellers/{uid} + owner private /seller_kyc/{uid})
     try {
-      const headers = await this.getAuthHeaders();
-      const res = await fetch('/api/commerce/sellers/me', { headers });
+      const res = await authenticatedFetch('/api/commerce/sellers/me', {
+        dispatchSessionEvent: false,
+      });
       const body = await res.json();
       if (body.success) {
         return body.applied ? body.seller : null;
       }
-    } catch {
-      // Fallback to non-PII Firestore summary if backend unreachable
+    } catch (err) {
+      if (isSessionExpiredError(err)) {
+        // Allow non-PII doc fallback on passive load
+      }
     }
 
     // 2. Fallback to non-PII public summary doc
@@ -155,8 +155,9 @@ export class SellerClient {
   static async listSellers(): Promise<Seller[]> {
     // 1. Authoritative Admin API (returns /sellers enriched with /seller_kyc contact fields)
     try {
-      const headers = await this.getAuthHeaders();
-      const res = await fetch('/api/commerce/sellers', { headers });
+      const res = await authenticatedFetch('/api/commerce/sellers', {
+        dispatchSessionEvent: false,
+      });
       const body = await res.json();
       if (res.ok && body.success && Array.isArray(body.sellers)) {
         return body.sellers;
@@ -189,18 +190,12 @@ export class SellerClient {
     status: 'verified' | 'approved' | 'rejected' | 'under_review' | 'suspended' | 'pending',
     rejectionReason?: string
   ): Promise<Seller> {
-    const user = auth.currentUser;
-    if (!user) {
-      throw new Error('Authentication required.');
-    }
-
     const canonicalStatus: 'verified' | 'rejected' | 'under_review' | 'suspended' | 'pending' =
       status === 'approved' ? 'verified' : status;
 
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/sellers/${encodeURIComponent(sellerId)}/review`, {
+    const res = await authenticatedFetch(`/api/commerce/sellers/${encodeURIComponent(sellerId)}/review`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: canonicalStatus, rejectionReason }),
     });
     const body = await res.json();
@@ -214,10 +209,9 @@ export class SellerClient {
    * Publishes or saves a draft product listing on behalf of verified seller.
    */
   static async publishProduct(productData: SellerProductPayload): Promise<Product> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/products', {
+    const res = await authenticatedFetch('/api/commerce/products', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(productData),
     });
 
@@ -235,10 +229,9 @@ export class SellerClient {
     productId: string,
     updates: Partial<SellerProductPayload>
   ): Promise<Product> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/products/${encodeURIComponent(productId)}`, {
+    const res = await authenticatedFetch(`/api/commerce/products/${encodeURIComponent(productId)}`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates),
     });
 
@@ -253,10 +246,9 @@ export class SellerClient {
    * Soft-archives an owned product listing without deleting its record or historical orders.
    */
   static async archiveProduct(productId: string): Promise<Product> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/products/${encodeURIComponent(productId)}/archive`, {
+    const res = await authenticatedFetch(`/api/commerce/products/${encodeURIComponent(productId)}/archive`, {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
     });
 
     const body = await res.json();
@@ -273,10 +265,9 @@ export class SellerClient {
     productId: string,
     stock: number
   ): Promise<{ productId: string; stock: number; inStock: boolean }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/products/${encodeURIComponent(productId)}/inventory`, {
+    const res = await authenticatedFetch(`/api/commerce/products/${encodeURIComponent(productId)}/inventory`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stock }),
     });
 
@@ -295,8 +286,7 @@ export class SellerClient {
    * Retrieves orders containing products owned by the authenticated seller.
    */
   static async getMySellerOrders(): Promise<Order[]> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/orders', { headers });
+    const res = await authenticatedFetch('/api/commerce/orders');
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || 'Failed to retrieve store orders.');
@@ -319,10 +309,9 @@ export class SellerClient {
       notes?: string;
     }
   ): Promise<Order> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/orders/${encodeURIComponent(orderId)}/status`, {
+    const res = await authenticatedFetch(`/api/commerce/orders/${encodeURIComponent(orderId)}/status`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         status,
         ...(trackingPayload || {}),
@@ -349,10 +338,9 @@ export class SellerClient {
       markAsShipped?: boolean;
     }
   ): Promise<Order> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/orders/${encodeURIComponent(orderId)}/tracking`, {
+    const res = await authenticatedFetch(`/api/commerce/orders/${encodeURIComponent(orderId)}/tracking`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const body = await res.json();
@@ -366,8 +354,7 @@ export class SellerClient {
    * Lists customer disputes scoped to the authenticated seller's orders.
    */
   static async getMyDisputes(): Promise<OrderDispute[]> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/disputes', { headers });
+    const res = await authenticatedFetch('/api/commerce/disputes');
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || 'Failed to retrieve order disputes.');
@@ -382,9 +369,8 @@ export class SellerClient {
     entries: SellerLedgerEntry[];
     summary: SellerFinancialSummary;
   }> {
-    const headers = await this.getAuthHeaders();
     const url = sellerId ? `/api/commerce/sellers/ledger?sellerId=${encodeURIComponent(sellerId)}` : '/api/commerce/sellers/ledger';
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || 'Failed to fetch seller ledger.');
@@ -401,10 +387,9 @@ export class SellerClient {
     sellerId?: string,
     currency: string = 'USD'
   ): Promise<SellerPayoutRequest> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/sellers/payouts/request', {
+    const res = await authenticatedFetch('/api/commerce/sellers/payouts/request', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ amount, destination, sellerId, currency }),
     });
 
@@ -419,13 +404,12 @@ export class SellerClient {
    * Lists payout requests for current seller or with filters.
    */
   static async getPayouts(status?: string, sellerId?: string): Promise<SellerPayoutRequest[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (status) params.append('status', status);
     if (sellerId) params.append('sellerId', sellerId);
     const queryStr = params.toString() ? `?${params.toString()}` : '';
 
-    const res = await fetch(`/api/commerce/sellers/payouts${queryStr}`, { headers });
+    const res = await authenticatedFetch(`/api/commerce/sellers/payouts${queryStr}`);
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || 'Failed to fetch payout requests.');
@@ -441,10 +425,9 @@ export class SellerClient {
     action: 'approve' | 'reject' | 'hold',
     reason?: string
   ): Promise<SellerPayoutRequest> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/admin/payouts/${payoutId}/review`, {
+    const res = await authenticatedFetch(`/api/commerce/admin/payouts/${payoutId}/review`, {
       method: 'PATCH',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, reason }),
     });
 
@@ -462,10 +445,9 @@ export class SellerClient {
     payoutId: string,
     params: { success: boolean; providerReference?: string; failureReason?: string }
   ): Promise<SellerPayoutRequest> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/admin/payouts/${payoutId}/confirm`, {
+    const res = await authenticatedFetch(`/api/commerce/admin/payouts/${payoutId}/confirm`, {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
 
@@ -479,8 +461,7 @@ export class SellerClient {
   // --- KYC & Verification ---
 
   static async getMyKyc(): Promise<{ record: SellerKycRecord | null; history: KycHistoryEvent[] }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/kyc/me', { headers });
+    const res = await authenticatedFetch('/api/commerce/kyc/me');
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || 'Failed to load KYC status.');
@@ -503,10 +484,10 @@ export class SellerClient {
     payoutAccountHolderName?: string;
     privacyNoticeAccepted?: boolean;
   }): Promise<SellerKycRecord> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/kyc/submit', {
+    const res = await authenticatedFetch('/api/commerce/kyc/submit', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
+      idempotentRetry: true,
       body: JSON.stringify(payload),
     });
     const body = await res.json();
@@ -540,10 +521,10 @@ export class SellerClient {
       reader.readAsDataURL(file);
     });
 
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/commerce/kyc/documents', {
+    const res = await authenticatedFetch('/api/commerce/kyc/documents', {
       method: 'POST',
-      headers,
+      timeoutMs: 45000,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         documentType,
         fileName: file.name,
@@ -563,11 +544,13 @@ export class SellerClient {
     sellerId: string,
     docId: string
   ): Promise<{ viewUrl: string; expiresAt: string; fileName: string; mimeType: string }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/commerce/kyc/documents/${encodeURIComponent(sellerId)}/${encodeURIComponent(docId)}/token`, {
-      method: 'POST',
-      headers,
-    });
+    const res = await authenticatedFetch(
+      `/api/commerce/kyc/documents/${encodeURIComponent(sellerId)}/${encodeURIComponent(docId)}/token`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      }
+    );
     const body = await res.json();
     if (!res.ok || !body.success) {
       throw new Error(body?.error?.message || 'Failed to authorize document preview.');

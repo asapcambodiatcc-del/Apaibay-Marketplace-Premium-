@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { useProducts } from '../context/ProductContext';
 import { SellerClient, SellerProductPayload } from '../services/sellerClient';
+import { isSessionExpiredError } from '../services/authenticatedFetch';
 import {
   Seller,
   SellerLedgerEntry,
@@ -43,9 +44,11 @@ interface SellerPageProps {
   onShowToast: (msg: string, type?: 'success' | 'info' | 'error') => void;
 }
 
+const SELLER_DRAFT_STORAGE_KEY = 'apaibay_seller_application_draft_v1';
+
 export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
   const { t } = useLanguage();
-  const { user, isAuthenticated, openAuthModal } = useAuth();
+  const { user, isAuthenticated, openAuthModal, requestReauth } = useAuth();
   const { allProducts, refreshProducts } = useProducts();
 
   const [sellerProfile, setSellerProfile] = useState<Seller | null>(null);
@@ -99,10 +102,101 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
   const [uploadingKycDoc, setUploadingKycDoc] = useState<boolean>(false);
   const [kycPrivacyAccepted, setKycPrivacyAccepted] = useState<boolean>(true);
   const [showKycSection, setShowKycSection] = useState<boolean>(false);
+  const applyIdempotencyKeyRef = useRef<string | null>(null);
+  const hasHydratedDraftRef = useRef<boolean>(false);
+
+  const loadDraftFromSession = useCallback(() => {
+    try {
+      const raw = sessionStorage.getItem(SELLER_DRAFT_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as Record<string, any>;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const clearSellerDraft = useCallback(() => {
+    applyIdempotencyKeyRef.current = null;
+    try {
+      sessionStorage.removeItem(SELLER_DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Restore draft on mount (never stores sensitive identity numbers or file binaries in storage)
+  useEffect(() => {
+    if (hasHydratedDraftRef.current) return;
+    hasHydratedDraftRef.current = true;
+    const draft = loadDraftFromSession();
+    if (draft) {
+      if (typeof draft.applyStoreName === 'string' && draft.applyStoreName) setApplyStoreName(draft.applyStoreName);
+      if (typeof draft.applyOwnerName === 'string' && draft.applyOwnerName) setApplyOwnerName(draft.applyOwnerName);
+      if (typeof draft.applyEmail === 'string' && draft.applyEmail) setApplyEmail(draft.applyEmail);
+      if (typeof draft.applyPhone === 'string' && draft.applyPhone) setApplyPhone(draft.applyPhone);
+      if (typeof draft.applyCountry === 'string' && draft.applyCountry) setApplyCountry(draft.applyCountry);
+      if (typeof draft.applyAddress === 'string' && draft.applyAddress) setApplyAddress(draft.applyAddress);
+      if (Array.isArray(draft.applyCategories) && draft.applyCategories.length > 0) setApplyCategories(draft.applyCategories);
+      if (typeof draft.applyDescription === 'string' && draft.applyDescription) setApplyDescription(draft.applyDescription);
+      if (draft.applyBusinessType) setApplyBusinessType(draft.applyBusinessType);
+      if (typeof draft.applyWebsite === 'string' && draft.applyWebsite) setApplyWebsite(draft.applyWebsite);
+      if (typeof draft.applyDocuments === 'string' && draft.applyDocuments) setApplyDocuments(draft.applyDocuments);
+      if (draft.kycDocType) setKycDocType(draft.kycDocType);
+      if (typeof draft.applyIdempotencyKey === 'string') applyIdempotencyKeyRef.current = draft.applyIdempotencyKey;
+    }
+  }, [loadDraftFromSession]);
+
+  // Persist non-sensitive onboarding draft fields automatically while typing
+  useEffect(() => {
+    if (sellerProfile && sellerProfile.verificationStatus === 'verified' && !isResubmitting) {
+      return;
+    }
+    if (!applyStoreName && !applyDescription && !applyPhone && !applyAddress) {
+      return;
+    }
+    try {
+      sessionStorage.setItem(
+        SELLER_DRAFT_STORAGE_KEY,
+        JSON.stringify({
+          applyStoreName,
+          applyOwnerName,
+          applyEmail,
+          applyPhone,
+          applyCountry,
+          applyAddress,
+          applyCategories,
+          applyDescription,
+          applyBusinessType,
+          applyWebsite,
+          applyDocuments,
+          kycDocType,
+          applyIdempotencyKey: applyIdempotencyKeyRef.current,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    sellerProfile,
+    isResubmitting,
+    applyStoreName,
+    applyOwnerName,
+    applyEmail,
+    applyPhone,
+    applyCountry,
+    applyAddress,
+    applyCategories,
+    applyDescription,
+    applyBusinessType,
+    applyWebsite,
+    applyDocuments,
+    kycDocType,
+  ]);
 
   const populateFormWithSeller = useCallback((profile: Seller | null, kyc?: SellerKycRecord | null) => {
+    const draft = loadDraftFromSession();
     if (profile || kyc) {
-      setApplyStoreName(profile?.storeName || kyc?.shopName || '');
+      setApplyStoreName((prev) => prev || profile?.storeName || kyc?.shopName || draft?.applyStoreName || '');
       const safeProfileOwner =
         profile?.ownerName &&
         profile.ownerName !== 'Seller' &&
@@ -111,38 +205,42 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
           : '';
       const safeDisplayName =
         user?.displayName && !user.displayName.includes('@') ? user.displayName : '';
-      setApplyOwnerName(safeProfileOwner || kyc?.legalFullName || safeDisplayName || '');
-      setApplyEmail(kyc?.contactEmail || profile?.contactInfo?.email || user?.email || '');
-      setApplyPhone(profile?.contactInfo?.phone || '');
-      setApplyCountry(profile?.businessCountry || kyc?.countryOfRegistration || 'KH');
+      setApplyOwnerName((prev) => prev || safeProfileOwner || kyc?.legalFullName || draft?.applyOwnerName || safeDisplayName || '');
+      setApplyEmail((prev) => prev || kyc?.contactEmail || profile?.contactInfo?.email || draft?.applyEmail || user?.email || '');
+      setApplyPhone((prev) => prev || profile?.contactInfo?.phone || draft?.applyPhone || '');
+      setApplyCountry((prev) => prev || profile?.businessCountry || kyc?.countryOfRegistration || draft?.applyCountry || 'KH');
       setApplyAddress(
-        kyc?.residentialOrBusinessAddress ||
+        (prev) =>
+          prev ||
+          kyc?.residentialOrBusinessAddress ||
           profile?.businessAddress ||
           profile?.contactInfo?.address ||
+          draft?.applyAddress ||
           ''
       );
       setApplyCategories(
         profile?.productCategories && profile.productCategories.length > 0
           ? profile.productCategories
-          : ['electronics']
+          : draft?.applyCategories || ['electronics']
       );
-      setApplyDescription(profile?.description || '');
-      setApplyBusinessType(profile?.businessType || kyc?.profileType || 'individual');
-      setApplyWebsite(profile?.websiteUrl || '');
-      setApplyDocuments(
-        Array.isArray(kyc?.legacyDocumentRefs) && kyc!.legacyDocumentRefs!.length > 0
+      setApplyDescription((prev) => prev || profile?.description || draft?.applyDescription || '');
+      setApplyBusinessType(profile?.businessType || kyc?.profileType || draft?.applyBusinessType || 'individual');
+      setApplyWebsite((prev) => prev || profile?.websiteUrl || draft?.applyWebsite || '');
+      setApplyDocuments((prev) =>
+        prev ||
+        (Array.isArray(kyc?.legacyDocumentRefs) && kyc!.legacyDocumentRefs!.length > 0
           ? kyc!.legacyDocumentRefs!.join(', ')
           : Array.isArray(profile?.documents)
           ? profile!.documents!.join(', ')
-          : ''
+          : draft?.applyDocuments || '')
       );
     } else if (user) {
       const safeDisplayName =
         user.displayName && !user.displayName.includes('@') ? user.displayName : '';
-      setApplyOwnerName(safeDisplayName);
-      setApplyEmail(user.email || '');
+      setApplyOwnerName((prev) => prev || draft?.applyOwnerName || safeDisplayName);
+      setApplyEmail((prev) => prev || draft?.applyEmail || user.email || '');
     }
-  }, [user]);
+  }, [user, loadDraftFromSession]);
 
   const loadSellerData = useCallback(async () => {
     if (!isAuthenticated || !user) {
@@ -271,6 +369,13 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
       setPayoutsList(payoutsData);
       setLedgerSubTab('payouts');
     } catch (err: any) {
+      if (isSessionExpiredError(err)) {
+        onShowToast('Your session expired. Sign in again to submit your withdrawal request.', 'info');
+        requestReauth('Your session expired. Please sign in again to submit your payout request.', async () => {
+          await handleRequestPayout(e);
+        });
+        return;
+      }
       onShowToast(err?.message || 'Failed to submit withdrawal request.', 'error');
     } finally {
       setSubmittingPayout(false);
@@ -289,6 +394,90 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
           : prev
         : [...prev, cat]
     );
+  };
+
+  const executeSubmitSellerApplication = async () => {
+    try {
+      setSubmittingApply(true);
+      const docsArray = applyDocuments
+        .split(',')
+        .map((d) => d.trim())
+        .filter(Boolean);
+
+      if (!applyIdempotencyKeyRef.current) {
+        applyIdempotencyKeyRef.current = `idemp_seller_${user?.uid || 'anon'}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      }
+
+      const created = await SellerClient.apply({
+        storeName: applyStoreName.trim(),
+        ownerName: applyOwnerName.trim(),
+        description: applyDescription.trim(),
+        businessCountry: applyCountry,
+        businessAddress: applyAddress.trim(),
+        productCategories: applyCategories,
+        businessType: applyBusinessType,
+        websiteUrl: applyWebsite.trim(),
+        documents: docsArray,
+        idempotencyKey: applyIdempotencyKeyRef.current,
+        contactInfo: {
+          email: applyEmail.trim() || user?.email || '',
+          phone: applyPhone.trim(),
+          address: applyAddress.trim(),
+        },
+      });
+
+      // Also record private KYC record with masked document number & profile metadata
+      try {
+        const updatedKyc = await SellerClient.submitKyc({
+          legalFullName: applyOwnerName.trim(),
+          shopName: applyStoreName.trim(),
+          countryOfRegistration: applyCountry,
+          residentialOrBusinessAddress: applyAddress.trim(),
+          phoneNumber: applyPhone.trim(),
+          profileType: applyBusinessType,
+          identityDocumentType: kycDocType,
+          identityNumber: kycDocNumber.trim() || undefined,
+          privacyNoticeAccepted: kycPrivacyAccepted,
+        });
+        setKycRecord(updatedKyc);
+      } catch (kycErr: any) {
+        if (isSessionExpiredError(kycErr)) {
+          throw kycErr;
+        }
+        // non-blocking if legacy apply already succeeded
+      }
+
+      if (kycSelectedFile) {
+        try {
+          await SellerClient.uploadKycDocument(kycSelectedFile, kycDocType, kycDocNumber.trim() || undefined);
+          setKycSelectedFile(null);
+        } catch (uploadErr: any) {
+          if (isSessionExpiredError(uploadErr)) {
+            throw uploadErr;
+          }
+          onShowToast(uploadErr?.message || 'Application saved, but document upload failed.', 'error');
+        }
+      }
+
+      clearSellerDraft();
+      setSellerProfile(created);
+      setIsResubmitting(false);
+      onShowToast('Seller & KYC application submitted successfully! Status is PENDING_REVIEW.', 'success');
+      await loadSellerData();
+      setActiveTab('overview');
+    } catch (err: any) {
+      if (isSessionExpiredError(err)) {
+        onShowToast('Session expired. Sign in again—your application form & selected document are preserved.', 'info');
+        requestReauth(
+          'Your session expired while submitting your seller application. Sign in again to resume automatically without losing your entered fields or selected KYC document.',
+          () => executeSubmitSellerApplication()
+        );
+        return;
+      }
+      onShowToast(err?.message || 'Failed to submit seller application. Please check your information and try again.', 'error');
+    } finally {
+      setSubmittingApply(false);
+    }
   };
 
   const handleApply = async (e: React.FormEvent) => {
@@ -330,67 +519,7 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
       return;
     }
 
-    try {
-      setSubmittingApply(true);
-      const docsArray = applyDocuments
-        .split(',')
-        .map((d) => d.trim())
-        .filter(Boolean);
-
-      const created = await SellerClient.apply({
-        storeName: applyStoreName.trim(),
-        ownerName: applyOwnerName.trim(),
-        description: applyDescription.trim(),
-        businessCountry: applyCountry,
-        businessAddress: applyAddress.trim(),
-        productCategories: applyCategories,
-        businessType: applyBusinessType,
-        websiteUrl: applyWebsite.trim(),
-        documents: docsArray,
-        contactInfo: {
-          email: applyEmail.trim() || user?.email || '',
-          phone: applyPhone.trim(),
-          address: applyAddress.trim(),
-        },
-      });
-
-      // Also record private KYC record with masked document number & profile metadata
-      try {
-        const updatedKyc = await SellerClient.submitKyc({
-          legalFullName: applyOwnerName.trim(),
-          shopName: applyStoreName.trim(),
-          countryOfRegistration: applyCountry,
-          residentialOrBusinessAddress: applyAddress.trim(),
-          phoneNumber: applyPhone.trim(),
-          profileType: applyBusinessType,
-          identityDocumentType: kycDocType,
-          identityNumber: kycDocNumber.trim() || undefined,
-          privacyNoticeAccepted: kycPrivacyAccepted,
-        });
-        setKycRecord(updatedKyc);
-      } catch {
-        // non-blocking if legacy apply already succeeded
-      }
-
-      if (kycSelectedFile) {
-        try {
-          await SellerClient.uploadKycDocument(kycSelectedFile, kycDocType, kycDocNumber.trim() || undefined);
-          setKycSelectedFile(null);
-        } catch (uploadErr: any) {
-          onShowToast(uploadErr?.message || 'Application saved, but document upload failed.', 'error');
-        }
-      }
-
-      setSellerProfile(created);
-      setIsResubmitting(false);
-      onShowToast('Seller & KYC application submitted successfully! Status is PENDING_REVIEW.', 'success');
-      await loadSellerData();
-      setActiveTab('overview');
-    } catch (err: any) {
-      onShowToast(err?.message || 'Failed to submit seller application. Please check your information and try again.', 'error');
-    } finally {
-      setSubmittingApply(false);
-    }
+    await executeSubmitSellerApplication();
   };
 
   const handleUploadKycDocOnly = async () => {
@@ -406,6 +535,14 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
       onShowToast('KYC document uploaded securely to private storage.', 'success');
       await loadSellerData();
     } catch (err: any) {
+      if (isSessionExpiredError(err)) {
+        onShowToast('Session expired. Sign in again to upload your selected KYC document.', 'info');
+        requestReauth(
+          'Your session expired. Sign in again to complete uploading your selected KYC document.',
+          () => handleUploadKycDocOnly()
+        );
+        return;
+      }
       onShowToast(err?.message || 'Failed to upload KYC document.', 'error');
     } finally {
       setUploadingKycDoc(false);
@@ -453,27 +590,38 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
       throw new Error('Only active verified sellers can create or edit product listings.');
     }
 
-    if (editingProduct) {
-      await SellerClient.updateProduct(editingProduct.id, payload);
-      await refreshProducts();
-      setShowProductModal(false);
-      setEditingProduct(null);
-      onShowToast(`Updated "${payload.name}" successfully.`, 'success');
-    } else {
-      await SellerClient.publishProduct(payload);
-      await refreshProducts();
-      setShowProductModal(false);
-      setEditingProduct(null);
-      onShowToast(
-        payload.status === 'draft'
-          ? `Saved "${payload.name}" as a merchant draft.`
-          : `Product "${payload.name}" published to marketplace!`,
-        'success'
-      );
+    try {
+      if (editingProduct) {
+        await SellerClient.updateProduct(editingProduct.id, payload);
+        await refreshProducts();
+        setShowProductModal(false);
+        setEditingProduct(null);
+        onShowToast(`Updated "${payload.name}" successfully.`, 'success');
+      } else {
+        await SellerClient.publishProduct(payload);
+        await refreshProducts();
+        setShowProductModal(false);
+        setEditingProduct(null);
+        onShowToast(
+          payload.status === 'draft'
+            ? `Saved "${payload.name}" as a merchant draft.`
+            : `Product "${payload.name}" published to marketplace!`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      if (isSessionExpiredError(err)) {
+        requestReauth('Your session expired. Sign in again to save your product listing.', () =>
+          handleSaveProductModal(payload)
+        );
+        return;
+      }
+      throw err;
     }
   };
 
   if (!isAuthenticated) {
+    const hasSavedDraft = Boolean(applyStoreName || applyDescription || kycSelectedFile);
     return (
       <div className="py-16 text-center max-w-md mx-auto space-y-4">
         <div className="w-16 h-16 rounded-3xl bg-[#ff6a00]/20 text-[#ff6a00] flex items-center justify-center mx-auto">
@@ -481,7 +629,9 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
         </div>
         <h2 className="text-xl font-extrabold text-slate-900 dark:text-white">Seller Center</h2>
         <p className="text-xs text-slate-500">
-          Sign in to your Apaibay account to access your merchant dashboard, store compliance, and product inventory.
+          {hasSavedDraft
+            ? 'Your session ended, but your entered seller application details and selected documents are preserved. Sign in again to resume.'
+            : 'Sign in to your Apaibay account to access your merchant dashboard, store compliance, and product inventory.'}
         </p>
         <button
           type="button"

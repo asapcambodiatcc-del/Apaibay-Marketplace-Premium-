@@ -2472,6 +2472,122 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onShowToast }) => {
                   {healthReport.webhookProcessing.status}
                 </span>
               </div>
+
+              {/* Runtime Telemetry & Auth Monitoring */}
+              {healthReport.telemetry && (
+                <div className="space-y-4">
+                  <h3 className="font-extrabold text-xs text-slate-900 dark:text-white">
+                    Runtime Reliability, Auth & Latency Telemetry
+                  </h3>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
+                      <span className="text-[10px] text-slate-400 font-semibold block">API Requests</span>
+                      <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">
+                        {healthReport.telemetry.totalRequests}
+                      </div>
+                      <span className="text-[10px] text-slate-400">
+                        In-flight: {healthReport.telemetry.inFlightRequests}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
+                      <span className="text-[10px] text-slate-400 font-semibold block">Auth Failures</span>
+                      <div
+                        className={`text-base font-extrabold mt-0.5 ${
+                          healthReport.telemetry.authFailures.total > 0 ? 'text-amber-500' : 'text-emerald-500'
+                        }`}
+                      >
+                        {healthReport.telemetry.authFailures.total}
+                      </div>
+                      <span className="text-[10px] text-slate-400">
+                        Expired: {healthReport.telemetry.authFailures.byReason?.TOKEN_EXPIRED || 0} / Revoked:{' '}
+                        {healthReport.telemetry.authFailures.byReason?.TOKEN_REVOKED || 0}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
+                      <span className="text-[10px] text-slate-400 font-semibold block">5xx Server Errors</span>
+                      <div
+                        className={`text-base font-extrabold mt-0.5 ${
+                          healthReport.telemetry.errors5xx > 0 ? 'text-red-500' : 'text-emerald-500'
+                        }`}
+                      >
+                        {healthReport.telemetry.errors5xx}
+                      </div>
+                      <span className="text-[10px] text-slate-400">
+                        4xx client: {healthReport.telemetry.errors4xx}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
+                      <span className="text-[10px] text-slate-400 font-semibold block">Avg / P95 Latency</span>
+                      <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">
+                        {healthReport.telemetry.overallLatencyMs.avg} / {healthReport.telemetry.overallLatencyMs.p95} ms
+                      </div>
+                      <span className="text-[10px] text-slate-400">
+                        Max: {healthReport.telemetry.overallLatencyMs.max} ms
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
+                      <span className="text-[10px] text-slate-400 font-semibold block">Rate-Limited / Timeouts</span>
+                      <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">
+                        {healthReport.telemetry.rateLimitedCount} / {healthReport.telemetry.timeoutCount}
+                      </div>
+                      <span className="text-[10px] text-slate-400">Redacted operational metrics</span>
+                    </div>
+                  </div>
+
+                  {healthReport.telemetry.endpoints.length > 0 && (
+                    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-500">
+                          <tr>
+                            <th className="py-2 px-3 font-bold">Normalized Endpoint</th>
+                            <th className="py-2 px-3 font-bold">Requests</th>
+                            <th className="py-2 px-3 font-bold">Errors</th>
+                            <th className="py-2 px-3 font-bold">Avg (ms)</th>
+                            <th className="py-2 px-3 font-bold">P95 (ms)</th>
+                            <th className="py-2 px-3 font-bold">Max (ms)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {healthReport.telemetry.endpoints.slice(0, 8).map((ep) => (
+                            <tr key={ep.endpoint}>
+                              <td className="py-1.5 px-3 font-mono text-slate-800 dark:text-slate-200">{ep.endpoint}</td>
+                              <td className="py-1.5 px-3">{ep.count}</td>
+                              <td className={`py-1.5 px-3 ${ep.errorCount > 0 ? 'text-amber-500 font-bold' : ''}`}>
+                                {ep.errorCount}
+                              </td>
+                              <td className="py-1.5 px-3">{ep.avgLatencyMs}</td>
+                              <td className="py-1.5 px-3">{ep.p95LatencyMs}</td>
+                              <td className="py-1.5 px-3">{ep.maxLatencyMs}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {healthReport.recentErrors && healthReport.recentErrors.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="font-extrabold text-xs text-slate-900 dark:text-white">
+                    Recent Sanitized Server Events ({healthReport.recentErrors.length})
+                  </h3>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                    {healthReport.recentErrors.slice(0, 8).map((err, idx) => (
+                      <div
+                        key={`${err.timestamp}-${idx}`}
+                        className="p-2.5 rounded-xl bg-red-50/60 dark:bg-red-950/20 border border-red-200/70 dark:border-red-900/50 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between text-slate-500 text-[10px]">
+                          <span className="font-bold uppercase">{err.context || 'server'}</span>
+                          <span>{new Date(err.timestamp).toLocaleTimeString()}</span>
+                        </div>
+                        <div className="text-red-700 dark:text-red-300 font-medium break-all">{err.message}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="py-8 text-center text-xs text-slate-400">Telemetry currently unavailable.</div>

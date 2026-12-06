@@ -19,6 +19,7 @@ import {
   FirebaseConfig,
   FirebaseIsolationReport,
   resolveServerFirebaseConfig,
+  parseServiceAccountCredentialJson,
 } from '../config/firebaseEnvironment';
 
 export type { FirebaseConfig, FirebaseIsolationReport };
@@ -61,26 +62,7 @@ const adminDiagnostics: AdminInitDiagnostics = {
 };
 
 function parseServiceAccountJson(rawJson: string): { valid: boolean; parsed?: any; error?: string } {
-  try {
-    const decoded = rawJson.startsWith('{')
-      ? rawJson
-      : Buffer.from(rawJson, 'base64').toString('utf8');
-    const parsed = JSON.parse(decoded);
-    if (
-      parsed &&
-      typeof parsed.project_id === 'string' &&
-      parsed.project_id.trim() &&
-      typeof parsed.private_key === 'string' &&
-      parsed.private_key.includes('BEGIN') &&
-      typeof parsed.client_email === 'string' &&
-      parsed.client_email.includes('@')
-    ) {
-      return { valid: true, parsed };
-    }
-    return { valid: false, error: 'Service account JSON is missing required fields (project_id, private_key, client_email).' };
-  } catch (err: any) {
-    return { valid: false, error: `Invalid service account JSON: ${err?.message || 'parse error'}` };
-  }
+  return parseServiceAccountCredentialJson(rawJson);
 }
 
 export function evaluateAdminCredentialState(): {
@@ -336,6 +318,10 @@ export function isTestInMemoryMode(): boolean {
 
 export function hasTestStorageAdapterOverride(): boolean {
   return process.env.NODE_ENV === 'test' && testStorageAdapterOverride !== null;
+}
+
+export function hasTestAdminAuthVerifierOverride(): boolean {
+  return process.env.NODE_ENV === 'test' && testAuthVerifierOverride !== null;
 }
 
 export function clearServerFirestoreTestStore(): void {
@@ -1102,4 +1088,62 @@ export async function runTransaction<T>(
       err
     );
   }
+}
+
+function isRetryableContentionError(err: any): boolean {
+  if (!err) return false;
+  // Never retry domain/business errors
+  if (err?.name === 'CommerceError') return false;
+  if (typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+    return false;
+  }
+  if (typeof err?.message === 'string' && /^[A-Z0-9_]+:/.test(err.message)) {
+    return false;
+  }
+
+  const rawCause = err?.cause || err;
+  const code = rawCause?.code ?? err?.code;
+  const msg = String(rawCause?.message || err?.message || '').toLowerCase();
+
+  if (code === 10 || code === 4 || code === 14 || code === 'ABORTED' || code === 'DEADLINE_EXCEEDED' || code === 'UNAVAILABLE') {
+    return true;
+  }
+  return (
+    msg.includes('aborted') ||
+    msg.includes('contention') ||
+    msg.includes('cross-transaction') ||
+    msg.includes('deadline exceeded') ||
+    msg.includes('unavailable') ||
+    msg.includes('try again')
+  );
+}
+
+export async function runTransactionWithRetry<T>(
+  dbArg: Firestore,
+  updateFunction: (transaction: TransactionLike) => Promise<T>,
+  options?: {
+    maxAttempts?: number;
+    initialDelayMs?: number;
+    maxDelayMs?: number;
+  }
+): Promise<T> {
+  const maxAttempts = Math.max(1, Math.min(8, options?.maxAttempts ?? 4));
+  const initialDelayMs = options?.initialDelayMs ?? 35;
+  const maxDelayMs = options?.maxDelayMs ?? 450;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await runTransaction(dbArg, updateFunction);
+    } catch (err: any) {
+      lastError = err;
+      if (attempt >= maxAttempts || !isRetryableContentionError(err)) {
+        throw err;
+      }
+      const exp = Math.min(maxDelayMs, initialDelayMs * Math.pow(2, attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(exp * 0.4)));
+      await new Promise((resolve) => setTimeout(resolve, exp + jitter));
+    }
+  }
+  throw lastError;
 }

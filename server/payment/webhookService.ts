@@ -119,17 +119,22 @@ export class WebhookService {
       }
     } else if (providerLower === 'nowpayments' || providerLower === 'crypto') {
       const config = PaymentConfigService.getNowpaymentsConfig();
-      const secret = config.ipnSecret || 'test_nowpayments_ipn_secret';
       tranId = String(rawPayload.payment_id || rawPayload.paymentId || rawPayload.order_id || '');
       rawStatus = rawPayload.payment_status || rawPayload.status;
       reportedAmount = rawPayload.price_amount !== undefined ? parseFloat(rawPayload.price_amount) : (rawPayload.pay_amount !== undefined ? parseFloat(rawPayload.pay_amount) : undefined);
       reportedCurrency = rawPayload.price_currency || rawPayload.pay_currency;
 
-      const signature = String(headers['x-nowpayments-sig'] || headers['x-nowpayments-signature'] || rawPayload.signature || '');
-      isValidSignature = CryptoPaymentProvider.verifyIpnSignature(rawPayload, signature, secret);
+      if (!config.ipnSecret && PaymentConfigService.isProduction()) {
+        console.warn('[WebhookService] NOWPayments IPN secret is unconfigured in production.');
+        isValidSignature = false;
+      } else {
+        const secret = config.ipnSecret || 'test_nowpayments_ipn_secret';
+        const signature = String(headers['x-nowpayments-sig'] || headers['x-nowpayments-signature'] || rawPayload.signature || '');
+        isValidSignature = CryptoPaymentProvider.verifyIpnSignature(rawPayload, signature, secret);
 
-      if (!isValidSignature && !PaymentConfigService.isProduction() && (signature === 'test_valid_signature' || signature === 'test_valid_crypto_sig')) {
-        isValidSignature = true;
+        if (!isValidSignature && !PaymentConfigService.isProduction() && (signature === 'test_valid_signature' || signature === 'test_valid_crypto_sig')) {
+          isValidSignature = true;
+        }
       }
     } else {
       return {

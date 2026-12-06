@@ -35,6 +35,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     registerWithEmail,
     sendPasswordReset,
     signInWithGoogle,
+    sessionExpiredReason,
+    clearSessionExpired,
   } = useAuth();
 
   const [mode, setMode] = useState<AuthModalMode>(initialMode);
@@ -192,6 +194,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-5 sm:p-6 space-y-4">
+          {/* Session Recovery Banner */}
+          {sessionExpiredReason && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-200 text-xs font-medium"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#ff6a00]" />
+              <div className="flex-1 space-y-1">
+                <div className="font-bold text-amber-900 dark:text-amber-100">Session Verification Required</div>
+                <p>{sessionExpiredReason}</p>
+              </div>
+              <button
+                type="button"
+                onClick={clearSessionExpired}
+                aria-label="Dismiss notice"
+                className="text-amber-600 hover:text-amber-800 dark:hover:text-amber-100 text-[11px] font-bold cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Error Banner */}
           {errorKey && (
             <div

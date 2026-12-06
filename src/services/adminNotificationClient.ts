@@ -9,6 +9,7 @@ import {
   onSnapshot,
 } from 'firebase/firestore';
 import { db, auth } from './firebase/config';
+import { authenticatedFetch } from './authenticatedFetch';
 import { AdminNotification } from '../types';
 
 const ADMIN_NOTIFICATIONS_COLLECTION = 'admin_notifications';
@@ -60,9 +61,8 @@ export class AdminNotificationClient {
     try {
       const user = auth.currentUser;
       if (user) {
-        const token = await user.getIdToken();
-        const res = await fetch('/api/commerce/admin/notifications', {
-          headers: { Authorization: `Bearer ${token}` },
+        const res = await authenticatedFetch('/api/commerce/admin/notifications', {
+          dispatchSessionEvent: false,
         });
         if (res.ok) {
           const body = await res.json();
@@ -123,10 +123,9 @@ export class AdminNotificationClient {
     try {
       const user = auth.currentUser;
       if (user) {
-        const token = await user.getIdToken();
-        await fetch(`/api/commerce/admin/notifications/${notificationId}/read`, {
+        await authenticatedFetch(`/api/commerce/admin/notifications/${encodeURIComponent(notificationId)}/read`, {
           method: 'PATCH',
-          headers: { Authorization: `Bearer ${token}` },
+          dispatchSessionEvent: false,
         });
       }
     } catch {

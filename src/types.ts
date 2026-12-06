@@ -514,8 +514,11 @@ export interface AdminAuditLog {
 }
 
 export interface SystemHealthReport {
-  overallStatus: 'healthy' | 'degraded' | 'unavailable';
+  overallStatus: 'healthy' | 'degraded' | 'unavailable' | 'critical';
   timestamp: string;
+  uptimeSeconds?: number;
+  environment?: string;
+  paymentEnvironment?: string;
   server: {
     service: string;
     status: 'healthy' | 'degraded' | 'unavailable';
@@ -554,6 +557,39 @@ export interface SystemHealthReport {
   webhookProcessing: {
     status: 'healthy' | 'degraded' | 'unavailable';
     message: string;
+  };
+  telemetry?: {
+    startedAt: string;
+    totalRequests: number;
+    inFlightRequests: number;
+    errors4xx: number;
+    errors5xx: number;
+    rateLimitedCount: number;
+    timeoutCount: number;
+    authFailures: {
+      total: number;
+      byReason: Record<string, number>;
+      recent: Array<{
+        timestamp: string;
+        reason: string;
+        endpoint: string;
+      }>;
+    };
+    overallLatencyMs: {
+      avg: number;
+      p95: number;
+      max: number;
+      sampleCount: number;
+    };
+    endpoints: Array<{
+      endpoint: string;
+      count: number;
+      errorCount: number;
+      avgLatencyMs: number;
+      p95LatencyMs: number;
+      maxLatencyMs: number;
+      lastSeenAt: string;
+    }>;
   };
   recentErrors: Array<{
     timestamp: string;

@@ -30,8 +30,13 @@ import { applyOrderStatusTransition } from '../commerce/orderTrackingService';
 
 const router = express.Router();
 
-// Apply administrative rate limiting (120 req/min per IP/admin)
-router.use(createRateLimiter({ windowMs: 60000, maxRequests: 120, keyPrefix: 'admin' }));
+// Define per-admin sliding-window rate limiter (120 req/min per authenticated admin UID)
+const adminRateLimiter = createRateLimiter({
+  windowMs: 60000,
+  maxRequests: 120,
+  keyPrefix: 'admin',
+  keyStrategy: 'user-or-ip',
+});
 
 // ---------------------------------------------------------------------------
 // 1. ROLE & PERMISSIONS MANAGEMENT
@@ -42,7 +47,7 @@ router.use(createRateLimiter({ windowMs: 60000, maxRequests: 120, keyPrefix: 'ad
  * Lists administrative users and their assigned roles.
  * Clearance: Any admin can view; only Super Admin can edit.
  */
-router.get('/roles', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.get('/roles', verifyFirebaseUser, adminRateLimiter, async (req: Request, res: Response) => {
   if (!req.user?.isAdmin) {
     res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: 'Admin clearance required.' } });
     return;
@@ -93,7 +98,7 @@ router.get('/roles', verifyFirebaseUser, async (req: Request, res: Response) => 
  * - Prevents altering or demoting the bootstrap primary super admin.
  * - Records append-only admin activity log.
  */
-router.put('/roles/:uid', verifyFirebaseUser, requirePermission('manage_roles'), async (req: Request, res: Response) => {
+router.put('/roles/:uid', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_roles'), async (req: Request, res: Response) => {
   const targetUid = req.params.uid;
   const { newRole, email } = req.body;
 
@@ -203,7 +208,7 @@ router.put('/roles/:uid', verifyFirebaseUser, requirePermission('manage_roles'),
  * Retrieves immutable administrative audit logs with optional filtering.
  * Clearance: Super Admin, Admin, Finance Manager.
  */
-router.get('/audit-logs', verifyFirebaseUser, requirePermission('view_audit_logs'), async (req: Request, res: Response) => {
+router.get('/audit-logs', verifyFirebaseUser, adminRateLimiter, requirePermission('view_audit_logs'), async (req: Request, res: Response) => {
   try {
     const { action, targetResourceType, adminUid, limit } = req.query;
     const logs = await AdminActivityLogService.listLogs({
@@ -233,7 +238,7 @@ router.get('/audit-logs', verifyFirebaseUser, requirePermission('view_audit_logs
  * Lists order disputes for administrative review.
  * Clearance: Super Admin, Admin, Support Staff, Finance Manager.
  */
-router.get('/disputes', verifyFirebaseUser, requirePermission('manage_disputes'), async (req: Request, res: Response) => {
+router.get('/disputes', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_disputes'), async (req: Request, res: Response) => {
   try {
     const { status, sellerId } = req.query;
     const list = await DisputeService.listDisputes(
@@ -259,7 +264,7 @@ router.get('/disputes', verifyFirebaseUser, requirePermission('manage_disputes')
  * GET /api/admin/disputes/:id
  * Retrieves dispute details.
  */
-router.get('/disputes/:id', verifyFirebaseUser, async (req: Request, res: Response) => {
+router.get('/disputes/:id', verifyFirebaseUser, adminRateLimiter, async (req: Request, res: Response) => {
   try {
     const dispute = await DisputeService.getDispute(req.params.id, req.user!);
     res.json({ success: true, data: dispute, dispute: dispute });
@@ -273,7 +278,7 @@ router.get('/disputes/:id', verifyFirebaseUser, async (req: Request, res: Respon
  * Updates dispute status or internal notes.
  * Clearance: Super Admin, Admin, Support Staff.
  */
-router.patch('/disputes/:id', verifyFirebaseUser, requirePermission('manage_disputes'), async (req: Request, res: Response) => {
+router.patch('/disputes/:id', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_disputes'), async (req: Request, res: Response) => {
   try {
     const { status, adminNotes } = req.body;
     if (!status) {
@@ -303,7 +308,7 @@ router.patch('/disputes/:id', verifyFirebaseUser, requirePermission('manage_disp
  * - Idempotently rejects duplicate refunds on already-refunded disputes.
  * - Writes immutable audit log.
  */
-router.post('/disputes/:id/refund', verifyFirebaseUser, requirePermission('issue_refunds'), async (req: Request, res: Response) => {
+router.post('/disputes/:id/refund', verifyFirebaseUser, adminRateLimiter, requirePermission('issue_refunds'), async (req: Request, res: Response) => {
   try {
     const { refundAmount, reason } = req.body;
     const result = await DisputeService.resolveWithRefund(
@@ -333,7 +338,7 @@ router.post('/disputes/:id/refund', verifyFirebaseUser, requirePermission('issue
  * Lists marketplace users (customers, sellers, staff).
  * Clearance: Super Admin, Admin.
  */
-router.get('/users', verifyFirebaseUser, requirePermission('manage_users'), async (req: Request, res: Response) => {
+router.get('/users', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_users'), async (req: Request, res: Response) => {
   try {
     const usersCol = collection(db, 'users');
     const snap = await getDocs(usersCol);
@@ -358,7 +363,7 @@ router.get('/users', verifyFirebaseUser, requirePermission('manage_users'), asyn
  * Suspends or reactivates a user.
  * Clearance: Super Admin, Admin.
  */
-router.patch('/users/:uid/status', verifyFirebaseUser, requirePermission('manage_users'), async (req: Request, res: Response) => {
+router.patch('/users/:uid/status', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_users'), async (req: Request, res: Response) => {
   const targetUid = req.params.uid;
   const { status, reason } = req.body;
 
@@ -428,7 +433,7 @@ router.patch('/users/:uid/status', verifyFirebaseUser, requirePermission('manage
  * Lists all catalog products with seller details and inventory levels.
  * Clearance: Super Admin, Admin.
  */
-router.get('/products', verifyFirebaseUser, requirePermission('manage_products'), async (req: Request, res: Response) => {
+router.get('/products', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_products'), async (req: Request, res: Response) => {
   try {
     const colRef = collection(db, 'products');
     const snap = await getDocs(colRef);
@@ -453,7 +458,7 @@ router.get('/products', verifyFirebaseUser, requirePermission('manage_products')
  * Compliance removal of a product listing.
  * Clearance: Super Admin, Admin.
  */
-router.delete('/products/:id', verifyFirebaseUser, requirePermission('manage_products'), async (req: Request, res: Response) => {
+router.delete('/products/:id', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_products'), async (req: Request, res: Response) => {
   const productId = req.params.id;
   const prodRef = doc(db, 'products', productId);
   const snap = await getDoc(prodRef);
@@ -487,7 +492,7 @@ router.delete('/products/:id', verifyFirebaseUser, requirePermission('manage_pro
  * Lists all marketplace orders across all merchants.
  * Clearance: Super Admin, Admin, Support Staff.
  */
-router.get('/orders', verifyFirebaseUser, requirePermission('manage_orders'), async (req: Request, res: Response) => {
+router.get('/orders', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_orders'), async (req: Request, res: Response) => {
   try {
     const ordersCol = collection(db, 'orders');
     const snap = await getDocs(ordersCol);
@@ -514,7 +519,7 @@ router.get('/orders', verifyFirebaseUser, requirePermission('manage_orders'), as
  * Administrative override of order status.
  * Clearance: Super Admin, Admin, Support Staff.
  */
-router.patch('/orders/:id/status', verifyFirebaseUser, requirePermission('manage_orders'), async (req: Request, res: Response) => {
+router.patch('/orders/:id/status', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_orders'), async (req: Request, res: Response) => {
   const orderId = req.params.id;
   const { status, reason } = req.body;
 
@@ -562,7 +567,7 @@ router.patch('/orders/:id/status', verifyFirebaseUser, requirePermission('manage
  * Authoritative, non-secret diagnostic overview of system health.
  * Clearance: Super Admin, Admin.
  */
-router.get('/health', verifyFirebaseUser, requirePermission('view_system_health'), async (req: Request, res: Response) => {
+router.get('/health', verifyFirebaseUser, adminRateLimiter, requirePermission('view_system_health'), async (req: Request, res: Response) => {
   try {
     const report = await SystemHealthService.checkSystemHealth();
     res.json({
@@ -587,7 +592,7 @@ router.get('/health', verifyFirebaseUser, requirePermission('view_system_health'
  * Lists all seller payout requests.
  * Clearance: Super Admin, Admin, Finance Manager.
  */
-router.get('/payouts', verifyFirebaseUser, requirePermission('view_financials'), async (req: Request, res: Response) => {
+router.get('/payouts', verifyFirebaseUser, adminRateLimiter, requirePermission('view_financials'), async (req: Request, res: Response) => {
   try {
     const { status, sellerId } = req.query;
     const payouts = await SellerLedgerService.listPayoutRequests(
@@ -612,7 +617,7 @@ router.get('/payouts', verifyFirebaseUser, requirePermission('view_financials'),
  * Approves, rejects, or holds a seller payout request.
  * Clearance: Super Admin, Finance Manager, Admin.
  */
-router.patch('/payouts/:payoutId/review', verifyFirebaseUser, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
+router.patch('/payouts/:payoutId/review', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
   try {
     const { payoutId } = req.params;
     const { action, reason } = req.body;
@@ -641,7 +646,7 @@ router.patch('/payouts/:payoutId/review', verifyFirebaseUser, requirePermission(
  * Authoritative payment-provider confirmation or failure recording for an approved payout.
  * Clearance: Super Admin, Finance Manager, Admin.
  */
-router.post('/payouts/:payoutId/confirm', verifyFirebaseUser, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
+router.post('/payouts/:payoutId/confirm', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
   try {
     const { payoutId } = req.params;
     const { success, providerReference, failureReason } = req.body;
@@ -674,7 +679,7 @@ router.post('/payouts/:payoutId/confirm', verifyFirebaseUser, requirePermission(
  * Releases matured settlement balances strictly after delivery and dispute/return hold period.
  * Clearance: Super Admin, Finance Manager, Admin.
  */
-router.post('/settlement/release', verifyFirebaseUser, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
+router.post('/settlement/release', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
   try {
     const { orderId } = req.body;
     if (!orderId) {
@@ -698,7 +703,7 @@ router.post('/settlement/release', verifyFirebaseUser, requirePermission('manage
  * Updates platform default or seller-specific commission rate.
  * Clearance: Super Admin, Finance Manager, Admin.
  */
-router.patch('/commission-rate', verifyFirebaseUser, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
+router.patch('/commission-rate', verifyFirebaseUser, adminRateLimiter, requirePermission('manage_payouts'), async (req: Request, res: Response) => {
   try {
     const { rate, sellerId } = req.body;
     const result = await SellerLedgerService.updateCommissionRate(Number(rate), req.user!, sellerId);
@@ -719,7 +724,7 @@ router.patch('/commission-rate', verifyFirebaseUser, requirePermission('manage_p
  * GET /api/admin/kyc
  * Lists KYC applications for authorized reviewers (SUPER_ADMIN / ADMIN only).
  */
-router.get('/kyc', verifyFirebaseUser, requirePermission('kyc:read'), async (req: Request, res: Response) => {
+router.get('/kyc', verifyFirebaseUser, adminRateLimiter, requirePermission('kyc:read'), async (req: Request, res: Response) => {
   try {
     const status = req.query.status ? String(req.query.status) : undefined;
     const applications = await KycService.listKycApplications(req.user!, {
@@ -738,7 +743,7 @@ router.get('/kyc', verifyFirebaseUser, requirePermission('kyc:read'), async (req
  * GET /api/admin/kyc/:sellerId
  * Fetches KYC profile, verification sub-statuses, masked fields, and history log.
  */
-router.get('/kyc/:sellerId', verifyFirebaseUser, requirePermission('kyc:read'), async (req: Request, res: Response) => {
+router.get('/kyc/:sellerId', verifyFirebaseUser, adminRateLimiter, requirePermission('kyc:read'), async (req: Request, res: Response) => {
   try {
     const detail = await KycService.getKycDetail(req.user!, req.params.sellerId);
     res.json({ success: true, ...detail });
@@ -755,7 +760,7 @@ router.get('/kyc/:sellerId', verifyFirebaseUser, requirePermission('kyc:read'), 
  * PATCH /api/admin/kyc/:sellerId/review
  * Approves, rejects, marks under review, requests info, suspends, or expires KYC.
  */
-router.patch('/kyc/:sellerId/review', verifyFirebaseUser, requirePermission('kyc:review'), async (req: Request, res: Response) => {
+router.patch('/kyc/:sellerId/review', verifyFirebaseUser, adminRateLimiter, requirePermission('kyc:review'), async (req: Request, res: Response) => {
   try {
     const { action, reason, phoneVerified, payoutOwnershipVerified, expiresInDays } = req.body;
     const validActions = ['approve', 'reject', 'under_review', 'request_info', 'suspend', 'expire'];
@@ -792,6 +797,7 @@ router.patch('/kyc/:sellerId/review', verifyFirebaseUser, requirePermission('kyc
 router.post(
   '/kyc/:sellerId/documents/:docId/token',
   verifyFirebaseUser,
+  adminRateLimiter,
   requirePermission('kyc:view_documents'),
   async (req: Request, res: Response) => {
     try {
@@ -817,7 +823,7 @@ router.post(
  * POST /api/admin/kyc/retention/purge
  * Purges expired document binaries past retention policy window.
  */
-router.post('/kyc/retention/purge', verifyFirebaseUser, requirePermission('kyc:review'), async (req: Request, res: Response) => {
+router.post('/kyc/retention/purge', verifyFirebaseUser, adminRateLimiter, requirePermission('kyc:review'), async (req: Request, res: Response) => {
   try {
     const result = await KycService.purgeExpiredDocuments(req.user!);
     res.json({ success: true, ...result });

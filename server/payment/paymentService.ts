@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import {
   db,
   doc,
@@ -7,7 +8,7 @@ import {
   collection,
   query,
   where,
-  getDocs,
+  runTransactionWithRetry,
 } from '../repositories/serverFirestore';
 import { AuthenticatedUser } from '../auth/roles';
 import { CommerceError } from '../commerce/orderService';
@@ -52,7 +53,7 @@ export class PaymentService {
       throw new CommerceError('INVALID_INPUT', 'orderId is required.', 400);
     }
 
-    // 1. Idempotency Check
+    // 1. Pre-check Idempotency Service (verifies user binding & payload hash)
     if (input.idempotencyKey) {
       const idempCheck = await IdempotencyService.check(input.idempotencyKey, user.uid);
       if (idempCheck.hit && idempCheck.cachedResult) {
@@ -63,82 +64,10 @@ export class PaymentService {
       }
     }
 
-    // 2. Load Order from Firestore
-    const orderRef = doc(db, 'orders', input.orderId);
-    const orderSnap = await getDoc(orderRef);
-
-    if (!orderSnap.exists()) {
-      throw new CommerceError('ORDER_NOT_FOUND', `Order #${input.orderId} does not exist.`, 404);
-    }
-
-    const orderData = orderSnap.data() as any;
-
-    // 3. Verify Order Ownership (Customer own order or Admin)
-    const orderOwnerUid = orderData.customerUid || orderData.userId;
-    if (orderOwnerUid !== user.uid && !user.isAdmin) {
-      throw new CommerceError(
-        'FORBIDDEN_ORDER_OWNERSHIP',
-        'You are not authorized to create a payment for this order.',
-        403
-      );
-    }
-
-    // 4. Verify Order Status
-    if (orderData.paymentStatus === 'paid') {
-      throw new CommerceError(
-        'ORDER_ALREADY_PAID',
-        `Order #${input.orderId} is already paid.`,
-        400
-      );
-    }
-
-    // 5. Prevent Duplicate Active Payment Intents for the same order
-    const paymentsCol = collection(db, 'payments');
-    const q = query(
-      paymentsCol,
-      where('orderId', '==', input.orderId)
-    );
-    const activeSnaps = await getDocs(q);
-    for (const d of activeSnaps.docs) {
-      const p = d.data() as any;
-      if (p.status === 'pending' || p.status === 'requires_action' || p.status === 'processing') {
-        // Return the existing active payment intent to prevent duplicate charges
-        return {
-          paymentIntent: {
-            id: d.id,
-            orderId: p.orderId,
-            customerUid: p.customerUid,
-            amount: p.amount,
-            currency: p.currency,
-            status: p.status,
-            methodType: p.method || p.methodType || 'card',
-            provider: p.provider || 'sandbox',
-            clientSecret: p.clientSecret || `sbx_sec_${d.id}`,
-            attemptsCount: p.attemptsCount || 1,
-            actionRequired: p.actionRequired,
-            sandboxMode: true,
-            safeMetadata: p.safeMetadata,
-            createdAt: p.createdAt,
-            updatedAt: p.updatedAt,
-          },
-        };
-      }
-    }
-
-    // 6. Authoritative Order Total & Currency (NEVER trust client payload)
-    const authoritativeAmount = parseFloat(Number(orderData.total).toFixed(2));
-    const authoritativeCurrency = (orderData.currency || 'USD').toUpperCase();
-
-    if (isNaN(authoritativeAmount) || authoritativeAmount <= 0) {
-      throw new CommerceError('INVALID_ORDER_TOTAL', 'Authoritative order total must be greater than zero.', 400);
-    }
-
-    // 7. Generate Server-Side IDs & State
-    const intentId = `pi_${Date.now().toString().slice(-6)}_${Math.random().toString(36).slice(2, 8)}`;
     const methodType: PaymentMethodType = input.methodType || 'card';
     const targetProvider: PaymentProvider = input.provider || PaymentProviderRegistry.resolveProviderForMethod(methodType);
 
-    // 8. State machine validation (created -> pending)
+    // State machine validation (created -> pending)
     const transitionCheck = validatePaymentTransition('created', 'pending', {
       user,
       actorType: user.isAdmin ? 'admin' : 'customer',
@@ -148,7 +77,6 @@ export class PaymentService {
       throw new CommerceError(transitionCheck.code || 'INVALID_TRANSITION', transitionCheck.message || 'Transition denied', 400);
     }
 
-    // 9. Call Provider Adapter via Registry
     let adapter;
     try {
       adapter = PaymentProviderRegistry.getAdapter(targetProvider);
@@ -156,46 +84,152 @@ export class PaymentService {
       throw new CommerceError('PROVIDER_NOT_CONFIGURED', adapterErr.message, 400);
     }
 
-    const providerIntent = await adapter.createPaymentIntent({
-      intentId,
-      orderId: input.orderId,
-      amount: authoritativeAmount,
-      currency: authoritativeCurrency,
-      methodType,
-      customerUid: user.uid,
-      safeMetadata: input.safeMetadata,
+    // 2. Atomic Transaction: Verify order ownership, paymentStatus, active intents & idempotency atomically
+    const txOutcome = await runTransactionWithRetry(db, async (transaction) => {
+      if (input.idempotencyKey) {
+        const keyRef = doc(db, 'idempotency_keys', input.idempotencyKey);
+        const keySnap = await transaction.get(keyRef);
+        if (keySnap.exists()) {
+          const data = keySnap.data() as any;
+          const boundUser = data.userId || data.customerUid;
+          if (boundUser && boundUser !== user.uid && !user.isAdmin) {
+            throw new CommerceError('IDEMPOTENCY_KEY_MISUSE', 'Cross-user idempotency key reuse is strictly prohibited.', 403);
+          }
+          if (data.resultData) {
+            return { existingIntent: data.resultData as PaymentIntent, replay: true };
+          }
+        }
+      }
+
+      const orderRef = doc(db, 'orders', input.orderId);
+      const orderSnap = await transaction.get(orderRef);
+
+      if (!orderSnap.exists()) {
+        throw new CommerceError('ORDER_NOT_FOUND', `Order #${input.orderId} does not exist.`, 404);
+      }
+
+      const orderData = orderSnap.data() as any;
+      const orderOwnerUid = orderData.customerUid || orderData.userId;
+      if (orderOwnerUid !== user.uid && !user.isAdmin) {
+        throw new CommerceError(
+          'FORBIDDEN_ORDER_OWNERSHIP',
+          'You are not authorized to create a payment for this order.',
+          403
+        );
+      }
+
+      if (orderData.paymentStatus === 'paid') {
+        throw new CommerceError(
+          'ORDER_ALREADY_PAID',
+          `Order #${input.orderId} is already paid.`,
+          400
+        );
+      }
+
+      // Check existing active intents atomically inside transaction
+      const paymentsQuery = query(collection(db, 'payments'), where('orderId', '==', input.orderId));
+      const activeSnaps = await transaction.get(paymentsQuery);
+      for (const d of activeSnaps.docs) {
+        const p = d.data() as any;
+        if (p.status === 'pending' || p.status === 'requires_action' || p.status === 'processing') {
+          return {
+            existingIntent: {
+              id: d.id,
+              orderId: p.orderId,
+              customerUid: p.customerUid,
+              amount: p.amount,
+              currency: p.currency,
+              status: p.status,
+              methodType: p.method || p.methodType || 'card',
+              provider: p.provider || 'sandbox',
+              clientSecret: p.clientSecret || `sbx_sec_${d.id}`,
+              attemptsCount: p.attemptsCount || 1,
+              actionRequired: p.actionRequired,
+              sandboxMode: true,
+              safeMetadata: p.safeMetadata,
+              createdAt: p.createdAt,
+              updatedAt: p.updatedAt,
+            } as PaymentIntent,
+            replay: true,
+          };
+        }
+      }
+
+      const authoritativeAmount = parseFloat(Number(orderData.total).toFixed(2));
+      const authoritativeCurrency = (orderData.currency || 'USD').toUpperCase();
+      if (isNaN(authoritativeAmount) || authoritativeAmount <= 0) {
+        throw new CommerceError('INVALID_ORDER_TOTAL', 'Authoritative order total must be greater than zero.', 400);
+      }
+
+      const intentId = `pi_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+      const providerIntent = await adapter.createPaymentIntent({
+        intentId,
+        orderId: input.orderId,
+        amount: authoritativeAmount,
+        currency: authoritativeCurrency,
+        methodType,
+        customerUid: user.uid,
+        safeMetadata: input.safeMetadata,
+      });
+
+      const isSandboxMode = adapter.isSandbox;
+      const now = new Date().toISOString();
+      const paymentIntent: PaymentIntent = {
+        id: intentId,
+        orderId: input.orderId,
+        customerUid: user.uid,
+        amount: authoritativeAmount,
+        currency: authoritativeCurrency,
+        status: 'pending',
+        methodType,
+        provider: targetProvider,
+        clientSecret: providerIntent.clientSecret,
+        idempotencyKey: input.idempotencyKey,
+        attemptsCount: 0,
+        sandboxMode: isSandboxMode,
+        safeMetadata: {
+          ...providerIntent.safeDetails,
+          orderId: input.orderId,
+        },
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      transaction.set(doc(db, 'payments', intentId), paymentIntent);
+
+      if (input.idempotencyKey) {
+        transaction.set(doc(db, 'idempotency_keys', input.idempotencyKey), {
+          key: input.idempotencyKey,
+          userId: user.uid,
+          operation: 'payment_intent_create',
+          createdAt: now,
+          resultData: paymentIntent,
+        });
+      }
+
+      return { createdIntent: paymentIntent, isSandboxMode, replay: false };
     });
 
-    const isSandboxMode = adapter.isSandbox;
-    const now = new Date().toISOString();
-    const paymentIntent: PaymentIntent = {
-      id: intentId,
-      orderId: input.orderId,
-      customerUid: user.uid,
-      amount: authoritativeAmount, // AUTHORITATIVE!
-      currency: authoritativeCurrency, // AUTHORITATIVE!
-      status: 'pending',
-      methodType,
-      provider: targetProvider,
-      clientSecret: providerIntent.clientSecret,
-      idempotencyKey: input.idempotencyKey,
-      attemptsCount: 0,
-      sandboxMode: isSandboxMode,
-      safeMetadata: {
-        ...providerIntent.safeDetails,
-        orderId: input.orderId,
-      },
-      createdAt: now,
-      updatedAt: now,
-    };
+    if (txOutcome.replay && txOutcome.existingIntent) {
+      return {
+        paymentIntent: txOutcome.existingIntent,
+        _idempotentReplay: true,
+      };
+    }
 
-    // 10. Persist Payment Record to Firestore (/payments/{intentId})
-    const paymentRef = doc(db, 'payments', intentId);
-    await setDoc(paymentRef, paymentIntent);
+    const paymentIntent = txOutcome.createdIntent!;
+    if (input.idempotencyKey) {
+      await IdempotencyService.save(
+        input.idempotencyKey,
+        user.uid,
+        'payment_intent_create',
+        paymentIntent
+      );
+    }
 
-    // 11. Write Append-Only Audit Event
+    // Write Append-Only Audit Event
     await PaymentEventService.recordEvent({
-      paymentId: intentId,
+      paymentId: paymentIntent.id,
       orderId: input.orderId,
       eventType: 'payment_intent_created',
       previousStatus: null,
@@ -205,23 +239,13 @@ export class PaymentService {
       provider: targetProvider,
       idempotencyKey: input.idempotencyKey,
       safeMetadata: {
-        amount: authoritativeAmount,
-        currency: authoritativeCurrency,
+        amount: paymentIntent.amount,
+        currency: paymentIntent.currency,
         method: methodType,
         provider: targetProvider,
-        isSandbox: isSandboxMode,
+        isSandbox: txOutcome.isSandboxMode,
       },
     });
-
-    // 12. Cache Idempotency Record
-    if (input.idempotencyKey) {
-      await IdempotencyService.save(
-        input.idempotencyKey,
-        user.uid,
-        'payment_intent_create',
-        paymentIntent
-      );
-    }
 
     return { paymentIntent };
   }
@@ -240,46 +264,72 @@ export class PaymentService {
     user: AuthenticatedUser
   ): Promise<{ payment: PaymentIntent; orderStatus: string; paymentStatus: PaymentStatus }> {
     const paymentRef = doc(db, 'payments', intentId);
-    const snap = await getDoc(paymentRef);
 
-    if (!snap.exists()) {
-      throw new CommerceError('PAYMENT_INTENT_NOT_FOUND', `Payment intent #${intentId} not found.`, 404);
-    }
+    // 1. Atomically claim 'processing' status inside transaction (blocks concurrent double confirm)
+    const claimed = await runTransactionWithRetry(db, async (tx) => {
+      const snap = await tx.get(paymentRef);
+      if (!snap.exists()) {
+        throw new CommerceError('PAYMENT_INTENT_NOT_FOUND', `Payment intent #${intentId} not found.`, 404);
+      }
 
-    const current = snap.data() as PaymentIntent;
+      const current = snap.data() as PaymentIntent;
 
-    // 1. Authorization & Ownership Check
-    if (current.customerUid !== user.uid && !user.isAdmin) {
-      throw new CommerceError('FORBIDDEN_PAYMENT_ACCESS', 'You are not authorized to process this payment.', 403);
-    }
+      if (current.customerUid !== user.uid && !user.isAdmin) {
+        throw new CommerceError('FORBIDDEN_PAYMENT_ACCESS', 'You are not authorized to process this payment.', 403);
+      }
 
-    // 2. State machine guard: from current -> processing
-    const toProcessingCheck = validatePaymentTransition(current.status, 'processing', {
-      user,
-      actorType: 'system', // Engine-driven state advance
+      if (current.status === 'processing') {
+        throw new CommerceError(
+          'PAYMENT_ALREADY_PROCESSING',
+          'Payment confirmation is already in progress.',
+          409
+        );
+      }
+      if (current.status === 'paid') {
+        throw new CommerceError(
+          'PAYMENT_ALREADY_PAID',
+          'This payment intent has already been paid.',
+          409
+        );
+      }
+
+      const toProcessingCheck = validatePaymentTransition(current.status, 'processing', {
+        user,
+        actorType: 'system',
+      });
+      if (!toProcessingCheck.allowed) {
+        throw new CommerceError(
+          toProcessingCheck.code || 'INVALID_PAYMENT_STATE_TRANSITION',
+          toProcessingCheck.message || `Cannot confirm payment in status '${current.status}'.`,
+          400
+        );
+      }
+
+      const claimNow = new Date().toISOString();
+      const processingDoc: PaymentIntent = {
+        ...current,
+        status: 'processing',
+        updatedAt: claimNow,
+      };
+      tx.set(paymentRef, processingDoc);
+      return { previousStatus: current.status, claimedIntent: processingDoc };
     });
 
-    if (!toProcessingCheck.allowed) {
-      throw new CommerceError(
-        toProcessingCheck.code || 'INVALID_PAYMENT_STATE_TRANSITION',
-        toProcessingCheck.message || `Cannot confirm payment in status '${current.status}'.`,
-        400
-      );
-    }
+    const current = claimed.claimedIntent;
 
     // Audit transition to processing
     await PaymentEventService.recordEvent({
       paymentId: intentId,
       orderId: current.orderId,
       eventType: 'payment_processing',
-      previousStatus: current.status,
+      previousStatus: claimed.previousStatus,
       newStatus: 'processing',
       actorType: 'system',
       actorUid: user.uid,
       provider: current.provider || 'sandbox',
     });
 
-    // 3. Call Provider Adapter via Registry
+    // 2. Call Provider Adapter via Registry
     const adapter = PaymentProviderRegistry.getAdapter(current.provider || 'sandbox');
     const providerResult = await adapter.processPayment({
       intentId,
@@ -293,29 +343,38 @@ export class PaymentService {
     });
 
     const now = new Date().toISOString();
-    const updatedPayment: PaymentIntent = {
-      ...current,
-      status: providerResult.status,
-      attemptsCount: (current.attemptsCount || 0) + 1,
-      lastAttempt: providerResult.attempt,
-      failure: providerResult.failure,
-      actionRequired: providerResult.actionRequired,
-      updatedAt: now,
-    };
-
-    // 4. Update Payment in Firestore
-    await setDoc(paymentRef, updatedPayment);
-
-    // 5. Synchronize with Phase 4B Order Payment Status
     const orderRef = doc(db, 'orders', current.orderId);
-    let newOrderStatus = 'Processing';
+    const updatedPayment = await runTransactionWithRetry(db, async (tx) => {
+      const latestSnap = await tx.get(paymentRef);
+      const latest = (latestSnap.exists() ? latestSnap.data() : current) as PaymentIntent;
+      const finalized: PaymentIntent = {
+        ...latest,
+        status: providerResult.status,
+        attemptsCount: (latest.attemptsCount || 0) + 1,
+        lastAttempt: providerResult.attempt,
+        failure: providerResult.failure,
+        actionRequired: providerResult.actionRequired,
+        updatedAt: now,
+      };
+      tx.set(paymentRef, finalized);
+
+      if (providerResult.status === 'paid') {
+        tx.update(orderRef, {
+          paymentStatus: 'paid',
+          updatedAt: now,
+        });
+      } else if (providerResult.status === 'failed') {
+        tx.update(orderRef, {
+          paymentStatus: 'failed',
+          updatedAt: now,
+        });
+      }
+      return finalized;
+    });
+
+    const newOrderStatus = 'Processing';
 
     if (providerResult.status === 'paid') {
-      await updateDoc(orderRef, {
-        paymentStatus: 'paid',
-        updatedAt: now,
-      });
-
       await SellerLedgerService.confirmPaymentSettlement(current.orderId);
 
       await PaymentEventService.recordEvent({
@@ -326,7 +385,7 @@ export class PaymentService {
         newStatus: 'paid',
         actorType: 'system',
         actorUid: user.uid,
-        provider: 'sandbox',
+        provider: current.provider || 'sandbox',
         safeMetadata: {
           transactionReference: providerResult.transactionReference,
           amount: current.amount,
@@ -341,17 +400,12 @@ export class PaymentService {
         newStatus: 'requires_action',
         actorType: 'system',
         actorUid: user.uid,
-        provider: 'sandbox',
+        provider: current.provider || 'sandbox',
         safeMetadata: {
           challengeId: providerResult.actionRequired?.challengeId,
         },
       });
     } else if (providerResult.status === 'failed') {
-      await updateDoc(orderRef, {
-        paymentStatus: 'failed',
-        updatedAt: now,
-      });
-
       await PaymentEventService.recordEvent({
         paymentId: intentId,
         orderId: current.orderId,
@@ -360,7 +414,7 @@ export class PaymentService {
         newStatus: 'failed',
         actorType: 'system',
         actorUid: user.uid,
-        provider: 'sandbox',
+        provider: current.provider || 'sandbox',
         safeMetadata: {
           failureCode: providerResult.failure?.code,
           failureMessage: providerResult.failure?.message,
@@ -385,25 +439,35 @@ export class PaymentService {
     user: AuthenticatedUser
   ): Promise<{ payment: PaymentIntent; paymentStatus: PaymentStatus }> {
     const paymentRef = doc(db, 'payments', intentId);
-    const snap = await getDoc(paymentRef);
 
-    if (!snap.exists()) {
-      throw new CommerceError('PAYMENT_INTENT_NOT_FOUND', `Payment intent #${intentId} not found.`, 404);
-    }
+    // Atomically claim 'processing' from 'requires_action' so concurrent action retries cannot double-settle
+    const current = await runTransactionWithRetry(db, async (tx) => {
+      const snap = await tx.get(paymentRef);
+      if (!snap.exists()) {
+        throw new CommerceError('PAYMENT_INTENT_NOT_FOUND', `Payment intent #${intentId} not found.`, 404);
+      }
 
-    const current = snap.data() as PaymentIntent;
+      const existing = snap.data() as PaymentIntent;
+      if (existing.customerUid !== user.uid && !user.isAdmin) {
+        throw new CommerceError('FORBIDDEN_PAYMENT_ACCESS', 'Access denied.', 403);
+      }
 
-    if (current.customerUid !== user.uid && !user.isAdmin) {
-      throw new CommerceError('FORBIDDEN_PAYMENT_ACCESS', 'Access denied.', 403);
-    }
+      if (existing.status !== 'requires_action') {
+        throw new CommerceError(
+          'INVALID_PAYMENT_STATE',
+          `Payment is in '${existing.status}' state; requires_action is needed to complete challenge.`,
+          existing.status === 'processing' || existing.status === 'paid' ? 409 : 400
+        );
+      }
 
-    if (current.status !== 'requires_action') {
-      throw new CommerceError(
-        'INVALID_PAYMENT_STATE',
-        `Payment is in '${current.status}' state; requires_action is needed to complete challenge.`,
-        400
-      );
-    }
+      const claimedDoc: PaymentIntent = {
+        ...existing,
+        status: 'processing',
+        updatedAt: new Date().toISOString(),
+      };
+      tx.set(paymentRef, claimedDoc);
+      return claimedDoc;
+    });
 
     // Call provider to confirm challenge
     const adapter = PaymentProviderRegistry.getAdapter(current.provider || 'sandbox');
@@ -414,25 +478,33 @@ export class PaymentService {
     });
 
     const now = new Date().toISOString();
-    const updatedPayment: PaymentIntent = {
-      ...current,
-      status: providerResult.status,
-      actionRequired: undefined,
-      failure: providerResult.failure,
-      lastAttempt: providerResult.attempt,
-      updatedAt: now,
-    };
-
-    await setDoc(paymentRef, updatedPayment);
-
-    // Update order
     const orderRef = doc(db, 'orders', current.orderId);
-    if (providerResult.status === 'paid') {
-      await updateDoc(orderRef, {
-        paymentStatus: 'paid',
+    const updatedPayment = await runTransactionWithRetry(db, async (tx) => {
+      const finalized: PaymentIntent = {
+        ...current,
+        status: providerResult.status,
+        actionRequired: undefined,
+        failure: providerResult.failure,
+        lastAttempt: providerResult.attempt,
         updatedAt: now,
-      });
+      };
+      tx.set(paymentRef, finalized);
 
+      if (providerResult.status === 'paid') {
+        tx.update(orderRef, {
+          paymentStatus: 'paid',
+          updatedAt: now,
+        });
+      } else {
+        tx.update(orderRef, {
+          paymentStatus: 'failed',
+          updatedAt: now,
+        });
+      }
+      return finalized;
+    });
+
+    if (providerResult.status === 'paid') {
       await SellerLedgerService.confirmPaymentSettlement(current.orderId);
 
       await PaymentEventService.recordEvent({
@@ -446,11 +518,6 @@ export class PaymentService {
         provider: current.provider || 'sandbox',
       });
     } else {
-      await updateDoc(orderRef, {
-        paymentStatus: 'failed',
-        updatedAt: now,
-      });
-
       await PaymentEventService.recordEvent({
         paymentId: intentId,
         orderId: current.orderId,

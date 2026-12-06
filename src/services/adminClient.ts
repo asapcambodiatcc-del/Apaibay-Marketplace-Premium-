@@ -1,4 +1,4 @@
-import { auth } from './firebase/config';
+import { authenticatedFetch } from './authenticatedFetch';
 import {
   AdminRoleUser,
   CanonicalRole,
@@ -13,22 +13,11 @@ import {
 } from '../types';
 
 export class AdminClient {
-  private static async getAuthHeaders(): Promise<Record<string, string>> {
-    const user = auth.currentUser;
-    if (!user) {
-      throw new Error('Authentication required for administrative access.');
-    }
-    const token = await user.getIdToken();
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    };
-  }
+  private static readonly jsonHeaders = { 'Content-Type': 'application/json' };
 
   // --- Roles & Permissions ---
   static async fetchRoles(): Promise<AdminRoleUser[]> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/admin/roles', { headers });
+    const res = await authenticatedFetch('/api/admin/roles');
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch roles');
@@ -37,10 +26,9 @@ export class AdminClient {
   }
 
   static async updateUserRole(uid: string, role: CanonicalRole): Promise<void> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/roles/${uid}`, {
+    const res = await authenticatedFetch(`/api/admin/roles/${encodeURIComponent(uid)}`, {
       method: 'PUT',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ role }),
     });
     const json = await res.json();
@@ -56,7 +44,6 @@ export class AdminClient {
     adminUid?: string;
     limit?: number;
   }): Promise<AdminAuditLog[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (filters?.action) params.set('action', filters.action);
     if (filters?.resourceType) params.set('resourceType', filters.resourceType);
@@ -64,7 +51,7 @@ export class AdminClient {
     if (filters?.limit) params.set('limit', String(filters.limit));
 
     const url = `/api/admin/audit-logs${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch audit logs');
@@ -74,13 +61,12 @@ export class AdminClient {
 
   // --- Disputes & Refunds ---
   static async fetchDisputes(filters?: { status?: string; sellerId?: string }): Promise<OrderDispute[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (filters?.status) params.set('status', filters.status);
     if (filters?.sellerId) params.set('sellerId', filters.sellerId);
 
     const url = `/api/admin/disputes${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch disputes');
@@ -89,8 +75,7 @@ export class AdminClient {
   }
 
   static async fetchDispute(disputeId: string): Promise<OrderDispute> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/disputes/${disputeId}`, { headers });
+    const res = await authenticatedFetch(`/api/admin/disputes/${encodeURIComponent(disputeId)}`);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch dispute details');
@@ -103,10 +88,9 @@ export class AdminClient {
     status: DisputeStatus,
     adminNotes?: string
   ): Promise<OrderDispute> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/disputes/${disputeId}`, {
+    const res = await authenticatedFetch(`/api/admin/disputes/${encodeURIComponent(disputeId)}`, {
       method: 'PATCH',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ status, adminNotes }),
     });
     const json = await res.json();
@@ -121,10 +105,9 @@ export class AdminClient {
     refundAmount?: number,
     reason?: string
   ): Promise<{ dispute: OrderDispute; refundReference?: string }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/disputes/${disputeId}/refund`, {
+    const res = await authenticatedFetch(`/api/admin/disputes/${encodeURIComponent(disputeId)}/refund`, {
       method: 'POST',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ refundAmount, reason }),
     });
     const json = await res.json();
@@ -136,8 +119,7 @@ export class AdminClient {
 
   // --- System Health ---
   static async fetchSystemHealth(): Promise<SystemHealthReport> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/admin/health', { headers });
+    const res = await authenticatedFetch('/api/admin/health');
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch system health');
@@ -147,13 +129,12 @@ export class AdminClient {
 
   // --- User Management ---
   static async fetchUsers(queryStr?: string, roleFilter?: string): Promise<any[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (queryStr) params.set('q', queryStr);
     if (roleFilter) params.set('role', roleFilter);
 
     const url = `/api/admin/users${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch marketplace users');
@@ -162,10 +143,9 @@ export class AdminClient {
   }
 
   static async updateUserStatus(uid: string, status: 'active' | 'suspended'): Promise<void> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/users/${uid}/status`, {
+    const res = await authenticatedFetch(`/api/admin/users/${encodeURIComponent(uid)}/status`, {
       method: 'PATCH',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ status }),
     });
     const json = await res.json();
@@ -176,12 +156,11 @@ export class AdminClient {
 
   // --- Product Management ---
   static async fetchProducts(queryStr?: string): Promise<any[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (queryStr) params.set('q', queryStr);
 
     const url = `/api/admin/products${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch products');
@@ -190,10 +169,8 @@ export class AdminClient {
   }
 
   static async deleteProduct(productId: string): Promise<void> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/products/${productId}`, {
+    const res = await authenticatedFetch(`/api/admin/products/${encodeURIComponent(productId)}`, {
       method: 'DELETE',
-      headers,
     });
     const json = await res.json();
     if (!res.ok || !json.success) {
@@ -203,12 +180,11 @@ export class AdminClient {
 
   // --- Order Oversight ---
   static async fetchOrders(status?: string): Promise<any[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (status) params.set('status', status);
 
     const url = `/api/admin/orders${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch orders');
@@ -217,10 +193,9 @@ export class AdminClient {
   }
 
   static async updateOrderStatus(orderId: string, status: string): Promise<void> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/orders/${orderId}/status`, {
+    const res = await authenticatedFetch(`/api/admin/orders/${encodeURIComponent(orderId)}/status`, {
       method: 'PATCH',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ status }),
     });
     const json = await res.json();
@@ -231,13 +206,12 @@ export class AdminClient {
 
   // --- Seller Payouts Management ---
   static async fetchPayouts(filters?: { status?: string; sellerId?: string }): Promise<SellerPayoutRequest[]> {
-    const headers = await this.getAuthHeaders();
     const params = new URLSearchParams();
     if (filters?.status) params.set('status', filters.status);
     if (filters?.sellerId) params.set('sellerId', filters.sellerId);
 
     const url = `/api/admin/payouts${params.toString() ? `?${params.toString()}` : ''}`;
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch payout requests');
@@ -250,10 +224,9 @@ export class AdminClient {
     action: 'approve' | 'reject' | 'hold',
     reason?: string
   ): Promise<SellerPayoutRequest> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/payouts/${payoutId}/review`, {
+    const res = await authenticatedFetch(`/api/admin/payouts/${encodeURIComponent(payoutId)}/review`, {
       method: 'PATCH',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ action, reason }),
     });
     const json = await res.json();
@@ -267,10 +240,9 @@ export class AdminClient {
     payoutId: string,
     params: { success: boolean; providerReference?: string; failureReason?: string }
   ): Promise<SellerPayoutRequest> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/payouts/${payoutId}/confirm`, {
+    const res = await authenticatedFetch(`/api/admin/payouts/${encodeURIComponent(payoutId)}/confirm`, {
       method: 'POST',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify(params),
     });
     const json = await res.json();
@@ -281,10 +253,9 @@ export class AdminClient {
   }
 
   static async releaseSettlement(orderId: string): Promise<any[]> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/admin/settlement/release', {
+    const res = await authenticatedFetch('/api/admin/settlement/release', {
       method: 'POST',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ orderId }),
     });
     const json = await res.json();
@@ -295,10 +266,9 @@ export class AdminClient {
   }
 
   static async updateCommissionRate(rate: number, sellerId?: string): Promise<void> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/admin/commission-rate', {
+    const res = await authenticatedFetch('/api/admin/commission-rate', {
       method: 'PATCH',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify({ rate, sellerId }),
     });
     const json = await res.json();
@@ -309,9 +279,8 @@ export class AdminClient {
 
   // --- Seller KYC & Verification ---
   static async fetchKycApplications(status?: KycVerificationStatus): Promise<SellerKycRecord[]> {
-    const headers = await this.getAuthHeaders();
     const url = status ? `/api/admin/kyc?status=${encodeURIComponent(status)}` : '/api/admin/kyc';
-    const res = await fetch(url, { headers });
+    const res = await authenticatedFetch(url);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch KYC applications');
@@ -320,8 +289,7 @@ export class AdminClient {
   }
 
   static async fetchKycDetail(sellerId: string): Promise<{ record: SellerKycRecord; history: KycHistoryEvent[] }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/kyc/${encodeURIComponent(sellerId)}`, { headers });
+    const res = await authenticatedFetch(`/api/admin/kyc/${encodeURIComponent(sellerId)}`);
     const json = await res.json();
     if (!res.ok || !json.success) {
       throw new Error(json?.error?.message || 'Failed to fetch KYC details');
@@ -339,10 +307,9 @@ export class AdminClient {
       expiresInDays?: number;
     }
   ): Promise<SellerKycRecord> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/admin/kyc/${encodeURIComponent(sellerId)}/review`, {
+    const res = await authenticatedFetch(`/api/admin/kyc/${encodeURIComponent(sellerId)}/review`, {
       method: 'PATCH',
-      headers,
+      headers: this.jsonHeaders,
       body: JSON.stringify(payload),
     });
     const json = await res.json();
@@ -356,12 +323,11 @@ export class AdminClient {
     sellerId: string,
     docId: string
   ): Promise<{ viewUrl: string; expiresAt: string; fileName: string; mimeType: string }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(
+    const res = await authenticatedFetch(
       `/api/admin/kyc/${encodeURIComponent(sellerId)}/documents/${encodeURIComponent(docId)}/token`,
       {
         method: 'POST',
-        headers,
+        headers: this.jsonHeaders,
       }
     );
     const json = await res.json();

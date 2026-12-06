@@ -354,7 +354,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onFocus={() => setIsSearchFocused(true)}
                 placeholder={t('common.searchPlaceholder', 'Search 50M+ products, luxury brands & deals...')}
                 aria-label={t('common.search', 'Search')}
-                className="w-full min-w-0 py-2 sm:py-2.5 pl-2 pr-1 text-sm bg-transparent text-slate-900 dark:text-white placeholder-slate-400 focus:outline-hidden [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
+                className="flex-1 w-full min-w-0 py-2 sm:py-2.5 pl-2 pr-1 text-base sm:text-sm bg-transparent text-slate-900 dark:text-white placeholder-slate-400 focus:outline-hidden touch-manipulation [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
               />
               {inputValue && (
                 <button

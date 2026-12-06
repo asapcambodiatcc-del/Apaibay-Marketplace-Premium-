@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import { verifyFirebaseUser } from '../auth/verifyFirebaseUser';
+import { createRateLimiter } from '../auth/rateLimiter';
 import { PaymentService } from '../payment/paymentService';
 import { ReconciliationService } from '../payment/reconciliationService';
 import { PaymentEventService } from '../payment/paymentEventService';
@@ -10,6 +11,13 @@ import { CryptoPaymentProvider } from '../payment/providers/cryptoProvider';
 import { db, doc, getDoc, updateDoc } from '../repositories/serverFirestore';
 
 export const paymentRoutes = Router();
+
+const paymentMutationRateLimiter = createRateLimiter({
+  windowMs: 60000,
+  maxRequests: 60,
+  keyPrefix: 'payment-mut',
+  keyStrategy: 'user-or-ip',
+});
 
 /**
  * GET /api/payments/config
@@ -47,10 +55,15 @@ paymentRoutes.post('/webhooks/:provider', async (req: Request, res: Response): P
  * Authoritative Payment Intent creation.
  * Resolves amount server-side from order total.
  */
-paymentRoutes.post('/intents', verifyFirebaseUser, async (req: Request, res: Response): Promise<void> => {
+paymentRoutes.post('/intents', verifyFirebaseUser, paymentMutationRateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const user = req.user!;
     const { orderId, methodType, idempotencyKey, safeMetadata } = req.body;
+    const headerIdemKey = typeof req.headers['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
+    const effectiveIdempotencyKey = headerIdemKey || idempotencyKey;
+
     if (String(methodType || '').toLowerCase() === 'crypto') {
       const rlKey = `intent:${user.uid || req.ip || 'anon'}`;
       if (!checkCryptoRateLimit(rlKey)) {
@@ -66,7 +79,7 @@ paymentRoutes.post('/intents', verifyFirebaseUser, async (req: Request, res: Res
       {
         orderId,
         methodType,
-        idempotencyKey,
+        idempotencyKey: effectiveIdempotencyKey,
         safeMetadata,
       },
       user
@@ -120,7 +133,7 @@ paymentRoutes.get('/intents/:intentId', verifyFirebaseUser, async (req: Request,
  * POST /api/payments/intents/:intentId/confirm
  * Processes payment simulation via Sandbox Provider.
  */
-paymentRoutes.post('/intents/:intentId/confirm', verifyFirebaseUser, async (req: Request, res: Response): Promise<void> => {
+paymentRoutes.post('/intents/:intentId/confirm', verifyFirebaseUser, paymentMutationRateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const user = req.user!;
     const { intentId } = req.params;
@@ -155,7 +168,7 @@ paymentRoutes.post('/intents/:intentId/confirm', verifyFirebaseUser, async (req:
  * POST /api/payments/intents/:intentId/action
  * Completes a 3DS / OTP verification challenge simulation.
  */
-paymentRoutes.post('/intents/:intentId/action', verifyFirebaseUser, async (req: Request, res: Response): Promise<void> => {
+paymentRoutes.post('/intents/:intentId/action', verifyFirebaseUser, paymentMutationRateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const user = req.user!;
     const { intentId } = req.params;
@@ -188,7 +201,7 @@ paymentRoutes.post('/intents/:intentId/action', verifyFirebaseUser, async (req: 
  * POST /api/payments/intents/:intentId/cancel
  * Cancels a pending payment intent.
  */
-paymentRoutes.post('/intents/:intentId/cancel', verifyFirebaseUser, async (req: Request, res: Response): Promise<void> => {
+paymentRoutes.post('/intents/:intentId/cancel', verifyFirebaseUser, paymentMutationRateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const user = req.user!;
     const { intentId } = req.params;
@@ -215,7 +228,7 @@ paymentRoutes.post('/intents/:intentId/cancel', verifyFirebaseUser, async (req: 
  * POST /api/payments/:paymentId/refund
  * Issues a refund for a paid transaction (Admin only).
  */
-paymentRoutes.post('/:paymentId/refund', verifyFirebaseUser, async (req: Request, res: Response): Promise<void> => {
+paymentRoutes.post('/:paymentId/refund', verifyFirebaseUser, paymentMutationRateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const user = req.user!;
     const { paymentId } = req.params;
@@ -362,7 +375,16 @@ paymentRoutes.post('/crypto/estimate', verifyFirebaseUser, async (req: Request, 
         res.status(404).json({ success: false, error: 'Order not found' });
         return;
       }
-      targetAmount = (snap.data() as any).total;
+      const orderData = snap.data() as any;
+      const orderOwnerUid = orderData.customerUid || orderData.userId;
+      if (!req.user!.isAdmin && (!orderOwnerUid || orderOwnerUid !== req.user!.uid)) {
+        res.status(403).json({
+          success: false,
+          error: { code: 'FORBIDDEN_ORDER_ACCESS', message: 'You are not authorized to estimate payment for this order.' },
+        });
+        return;
+      }
+      targetAmount = orderData.total;
     } else if (typeof amount === 'number' && amount > 0) {
       targetAmount = amount;
     } else {
