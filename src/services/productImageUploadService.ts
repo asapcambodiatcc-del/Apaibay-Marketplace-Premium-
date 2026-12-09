@@ -1,0 +1,479 @@
+import { isValidHttpImageUrl } from '../components/seller/sellerUtils';
+
+export const MAX_PRODUCT_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per image
+export const MAX_PRODUCT_IMAGE_MB = 10;
+
+export const ALLOWED_PRODUCT_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+
+export const ALLOWED_PRODUCT_IMAGE_EXTENSIONS = new Set([
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+]);
+
+export const PRODUCT_IMAGE_ACCEPT_ATTRIBUTE =
+  'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp';
+
+export interface CloudinaryUploadConfig {
+  configured: boolean;
+  cloudName: string;
+  uploadPreset: string;
+  uploadEndpoint: string;
+}
+
+export interface ProductImageFileLike {
+  name: string;
+  type: string;
+  size: number;
+  slice?: (start?: number, end?: number) => Blob;
+  arrayBuffer?: () => Promise<ArrayBuffer>;
+}
+
+export interface CloudinaryUploadResponse {
+  secureUrl: string;
+  bytes?: number;
+  format?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface CloudinaryTransportParams {
+  endpoint: string;
+  cloudName: string;
+  uploadPreset: string;
+  file: ProductImageFileLike;
+  onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
+  timeoutMs: number;
+}
+
+export type CloudinaryUploadTransport = (
+  params: CloudinaryTransportParams
+) => Promise<{ status: number; body: any }>;
+
+export class ProductImageUploadError extends Error {
+  public readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'ProductImageUploadError';
+    this.code = code;
+  }
+}
+
+const SAFE_CLOUD_NAME_REGEX = /^[a-z0-9_-]{2,80}$/i;
+const SAFE_PRESET_NAME_REGEX = /^[a-z0-9._-]{1,120}$/i;
+
+declare global {
+  interface ImportMetaEnv {
+    readonly VITE_CLOUDINARY_CLOUD_NAME?: string;
+    readonly VITE_CLOUDINARY_UPLOAD_PRESET?: string;
+  }
+  interface ImportMeta {
+    readonly env?: ImportMetaEnv;
+  }
+}
+
+function getDefaultClientEnv(): Record<string, any> {
+  try {
+    if (!import.meta.env) {
+      return {};
+    }
+    return {
+      VITE_CLOUDINARY_CLOUD_NAME: import.meta.env.VITE_CLOUDINARY_CLOUD_NAME,
+      VITE_CLOUDINARY_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Resolves optional Cloudinary direct-upload configuration from Vite client env.
+ * Uses ONLY non-secret public identifiers (`VITE_CLOUDINARY_CLOUD_NAME` and `VITE_CLOUDINARY_UPLOAD_PRESET`).
+ */
+export function resolveCloudinaryUploadConfig(
+  env: Record<string, any> = getDefaultClientEnv()
+): CloudinaryUploadConfig {
+  const rawCloudName = String(env?.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
+  const rawUploadPreset = String(env?.VITE_CLOUDINARY_UPLOAD_PRESET || '').trim();
+
+  const cloudValid = SAFE_CLOUD_NAME_REGEX.test(rawCloudName);
+  const presetValid = SAFE_PRESET_NAME_REGEX.test(rawUploadPreset);
+  const configured = cloudValid && presetValid;
+
+  return {
+    configured,
+    cloudName: configured ? rawCloudName : '',
+    uploadPreset: configured ? rawUploadPreset : '',
+    uploadEndpoint: configured
+      ? `https://api.cloudinary.com/v1_1/${encodeURIComponent(rawCloudName)}/image/upload`
+      : '',
+  };
+}
+
+export function getImageExtension(fileName: string): string {
+  const base = String(fileName || '').split(/[/\\]/).pop() || '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return '';
+  return base.slice(dotIdx + 1).toLowerCase();
+}
+
+function isMimeCompatibleWithExtension(mimeType: string, ext: string): boolean {
+  if (ext === 'jpg' || ext === 'jpeg') {
+    return mimeType === 'image/jpeg' || mimeType === 'image/jpg';
+  }
+  if (ext === 'png') {
+    return mimeType === 'image/png';
+  }
+  if (ext === 'webp') {
+    return mimeType === 'image/webp';
+  }
+  return false;
+}
+
+export function validateProductImageFileMetadata(
+  file: Pick<ProductImageFileLike, 'name' | 'type' | 'size'>
+): { valid: boolean; code?: string; error?: string } {
+  if (!file) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE',
+      error: 'Please select an image file to upload.',
+    };
+  }
+
+  const ext = getImageExtension(file.name);
+  if (!ext || !ALLOWED_PRODUCT_IMAGE_EXTENSIONS.has(ext)) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE_EXTENSION',
+      error: 'Only JPG, JPEG, PNG, and WebP image files are supported.',
+    };
+  }
+
+  const normalizedMime = String(file.type || '').toLowerCase().trim();
+  if (!ALLOWED_PRODUCT_IMAGE_MIME_TYPES.has(normalizedMime)) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE_MIME',
+      error: `Unsupported image type${normalizedMime ? ` (${normalizedMime})` : ''}. Please choose a JPG, PNG, or WebP photo.`,
+    };
+  }
+
+  if (!isMimeCompatibleWithExtension(normalizedMime, ext)) {
+    return {
+      valid: false,
+      code: 'MIME_EXTENSION_MISMATCH',
+      error: `File extension (.${ext}) does not match image MIME type (${normalizedMime}).`,
+    };
+  }
+
+  if (typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size <= 0) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE_SIZE',
+      error: 'The selected image file appears to be empty or corrupted.',
+    };
+  }
+
+  if (file.size > MAX_PRODUCT_IMAGE_BYTES) {
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+    return {
+      valid: false,
+      code: 'FILE_TOO_LARGE',
+      error: `Image size (${sizeMb} MB) exceeds the ${MAX_PRODUCT_IMAGE_MB} MB maximum limit.`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export function verifyProductImageMagicBytes(bytes: Uint8Array, mimeType: string): boolean {
+  const normalizedMime = String(mimeType || '').toLowerCase().trim();
+  if (bytes.length < 4) return false;
+
+  if (normalizedMime === 'image/jpeg' || normalizedMime === 'image/jpg') {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (normalizedMime === 'image/png') {
+    return (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47
+    );
+  }
+  if (normalizedMime === 'image/webp') {
+    if (bytes.length < 12) return false;
+    const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    const webp = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    return riff === 'RIFF' && webp === 'WEBP';
+  }
+  return false;
+}
+
+export async function validateProductImageFile(
+  file: ProductImageFileLike
+): Promise<{ valid: boolean; code?: string; error?: string }> {
+  const metaCheck = validateProductImageFileMetadata(file);
+  if (!metaCheck.valid) {
+    return metaCheck;
+  }
+
+  try {
+    let headerBuffer: ArrayBuffer | null = null;
+    if (typeof file.slice === 'function') {
+      const sliced = file.slice(0, 16);
+      if (sliced && typeof sliced.arrayBuffer === 'function') {
+        headerBuffer = await sliced.arrayBuffer();
+      }
+    } else if (typeof file.arrayBuffer === 'function') {
+      headerBuffer = await file.arrayBuffer();
+    }
+
+    if (headerBuffer) {
+      const bytes = new Uint8Array(headerBuffer);
+      if (!verifyProductImageMagicBytes(bytes, file.type)) {
+        return {
+          valid: false,
+          code: 'INVALID_IMAGE_SIGNATURE',
+          error: 'File content does not appear to be a valid JPG, PNG, or WebP image.',
+        };
+      }
+    }
+  } catch {
+    return {
+      valid: false,
+      code: 'FILE_READ_FAILED',
+      error: 'Unable to read the selected image file. Please try selecting it again.',
+    };
+  }
+
+  return { valid: true };
+}
+
+export function validateCloudinarySecureUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') {
+    throw new ProductImageUploadError(
+      'INVALID_RESPONSE_URL',
+      'Image upload succeeded, but Cloudinary did not return a valid HTTPS URL.'
+    );
+  }
+
+  const trimmed = rawUrl.trim();
+  if (!isValidHttpImageUrl(trimmed)) {
+    throw new ProductImageUploadError(
+      'INVALID_RESPONSE_URL',
+      'Returned Cloudinary image URL exceeds limits or is invalid.'
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ProductImageUploadError(
+      'INVALID_RESPONSE_URL',
+      'Returned Cloudinary image URL could not be parsed.'
+    );
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new ProductImageUploadError(
+      'INVALID_RESPONSE_URL',
+      'Returned product image URL must use HTTPS.'
+    );
+  }
+
+  return trimmed;
+}
+
+const defaultXhrTransport: CloudinaryUploadTransport = ({
+  endpoint,
+  uploadPreset,
+  file,
+  onProgress,
+  signal,
+  timeoutMs,
+}) => {
+  return new Promise((resolve, reject) => {
+    if (typeof XMLHttpRequest === 'undefined') {
+      reject(
+        new ProductImageUploadError(
+          'TRANSPORT_UNAVAILABLE',
+          'Browser upload transport is unavailable in this environment.'
+        )
+      );
+      return;
+    }
+
+    if (signal?.aborted) {
+      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      xhr.abort();
+      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.open('POST', endpoint, true);
+    xhr.timeout = timeoutMs;
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0 && onProgress) {
+        const pct = Math.min(99, Math.max(1, Math.round((evt.loaded / evt.total) * 100)));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      let parsedBody: any = null;
+      try {
+        parsedBody = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        parsedBody = null;
+      }
+      resolve({ status: xhr.status, body: parsedBody });
+    };
+
+    xhr.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new ProductImageUploadError(
+          'NETWORK_ERROR',
+          'Network connection was interrupted while uploading. Please try again or paste an HTTPS URL.'
+        )
+      );
+    };
+
+    xhr.ontimeout = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new ProductImageUploadError(
+          'UPLOAD_TIMEOUT',
+          'Image upload timed out. Please check your connection and try again.'
+        )
+      );
+    };
+
+    xhr.onabort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.'));
+    };
+
+    // Unsigned preset upload: ONLY send file + upload_preset (never api_key, api_secret, or custom public_id)
+    const formData = new FormData();
+    formData.append('file', file as unknown as Blob, file.name);
+    formData.append('upload_preset', uploadPreset);
+    xhr.send(formData);
+  });
+};
+
+export async function uploadProductImageToCloudinary(
+  file: ProductImageFileLike,
+  options?: {
+    env?: Record<string, any>;
+    onProgress?: (percent: number) => void;
+    signal?: AbortSignal;
+    transport?: CloudinaryUploadTransport;
+    timeoutMs?: number;
+  }
+): Promise<CloudinaryUploadResponse> {
+  const config = resolveCloudinaryUploadConfig(options?.env);
+  if (!config.configured) {
+    throw new ProductImageUploadError(
+      'CLOUDINARY_NOT_CONFIGURED',
+      'Direct image upload is disabled until Cloudinary configuration is supplied.'
+    );
+  }
+
+  const validation = await validateProductImageFile(file);
+  if (!validation.valid) {
+    throw new ProductImageUploadError(
+      validation.code || 'INVALID_IMAGE_FILE',
+      validation.error || 'Selected image file is invalid.'
+    );
+  }
+
+  if (options?.signal?.aborted) {
+    throw new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.');
+  }
+
+  options?.onProgress?.(5);
+
+  const transport = options?.transport || defaultXhrTransport;
+  const timeoutMs = options?.timeoutMs ?? 60_000;
+
+  let res: { status: number; body: any };
+  try {
+    res = await transport({
+      endpoint: config.uploadEndpoint,
+      cloudName: config.cloudName,
+      uploadPreset: config.uploadPreset,
+      file,
+      onProgress: options?.onProgress,
+      signal: options?.signal,
+      timeoutMs,
+    });
+  } catch (err: any) {
+    if (err instanceof ProductImageUploadError) {
+      throw err;
+    }
+    throw new ProductImageUploadError(
+      'NETWORK_ERROR',
+      err?.message || 'Network interruption during image upload.'
+    );
+  }
+
+  if (res.status < 200 || res.status >= 300) {
+    const remoteMsg =
+      typeof res.body?.error?.message === 'string' && res.body.error.message.trim()
+        ? res.body.error.message.trim()
+        : `Upload failed with status ${res.status}.`;
+    throw new ProductImageUploadError('CLOUDINARY_UPLOAD_FAILED', remoteMsg);
+  }
+
+  const secureUrl = validateCloudinarySecureUrl(res.body?.secure_url);
+  options?.onProgress?.(100);
+
+  return {
+    secureUrl,
+    bytes: typeof res.body?.bytes === 'number' ? res.body.bytes : undefined,
+    format: typeof res.body?.format === 'string' ? res.body.format : undefined,
+    width: typeof res.body?.width === 'number' ? res.body.width : undefined,
+    height: typeof res.body?.height === 'number' ? res.body.height : undefined,
+  };
+}
