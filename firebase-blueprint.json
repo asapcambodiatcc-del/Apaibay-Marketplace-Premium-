@@ -45,7 +45,9 @@
         "sku": { "type": "string", "maxLength": 50 },
         "barcode": { "type": "string", "maxLength": 50 },
         "description": { "type": "string", "maxLength": 5000 },
-        "image": { "type": "string", "maxLength": 500 },
+        "image": { "type": "string", "maxLength": 1000 },
+        "secondaryImage": { "type": "string", "maxLength": 1000 },
+        "videoUrl": { "type": "string", "maxLength": 1000 },
         "status": { "type": "string", "enum": ["active", "draft", "archived"] },
         "createdAt": { "type": "string", "maxLength": 50 },
         "updatedAt": { "type": "string", "maxLength": 50 }

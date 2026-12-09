@@ -9,6 +9,7 @@ export interface ValidatedProductFields {
   image: string;
   secondaryImage?: string;
   gallery: string[];
+  videoUrl?: string;
   sku?: string;
   features: string[];
   tags: string[];
@@ -219,6 +220,16 @@ export function validateCreateProductInput(body: any): {
   // Gallery (optional)
   const cleanGallery = normalizeGalleryUrls(body.gallery, errors) || [];
 
+  // Video URL (optional)
+  let cleanVideoUrl: string | undefined;
+  if (body.videoUrl !== undefined && body.videoUrl !== null && String(body.videoUrl).trim() !== '') {
+    if (!isSafeHttpUrl(body.videoUrl)) {
+      errors.push('Product video must be a valid http:// or https:// URL.');
+    } else {
+      cleanVideoUrl = String(body.videoUrl).trim();
+    }
+  }
+
   // SKU (optional)
   let cleanSku: string | undefined;
   if (body.sku !== undefined && body.sku !== null && String(body.sku).trim() !== '') {
@@ -265,6 +276,7 @@ export function validateCreateProductInput(body: any): {
       image: cleanImage,
       secondaryImage: cleanSecondaryImage,
       gallery: cleanGallery,
+      videoUrl: cleanVideoUrl,
       sku: cleanSku,
       features: cleanFeatures,
       tags: cleanTags,
@@ -406,7 +418,7 @@ export function validateUpdateProductInput(
 
   if (body.secondaryImage !== undefined) {
     hasAnyField = true;
-    const sec = String(body.secondaryImage || '').trim();
+    const sec = body.secondaryImage === null ? '' : String(body.secondaryImage || '').trim();
     if (sec === '') {
       updates.secondaryImage = null;
     } else if (!isSafeHttpUrl(sec)) {
@@ -421,6 +433,18 @@ export function validateUpdateProductInput(
     const cleanedGallery = normalizeGalleryUrls(body.gallery, errors);
     if (cleanedGallery !== undefined) {
       updates.gallery = cleanedGallery;
+    }
+  }
+
+  if (body.videoUrl !== undefined) {
+    hasAnyField = true;
+    const vid = body.videoUrl === null ? '' : String(body.videoUrl || '').trim();
+    if (vid === '') {
+      updates.videoUrl = null;
+    } else if (!isSafeHttpUrl(vid)) {
+      errors.push('Product video must be a valid http:// or https:// URL.');
+    } else {
+      updates.videoUrl = vid;
     }
   }
 

@@ -9,6 +9,7 @@ export interface Product {
   image: string;
   secondaryImage?: string;
   gallery?: string[];
+  videoUrl?: string;
   price: number;
   originalPrice: number;
   compareAtPrice?: number;

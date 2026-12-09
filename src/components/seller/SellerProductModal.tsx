@@ -1,16 +1,31 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { X, Package, AlertTriangle, Upload, CheckCircle2, Loader2, Trash2 } from 'lucide-react';
+import {
+  X,
+  Package,
+  AlertTriangle,
+  Upload,
+  CheckCircle2,
+  Loader2,
+  Trash2,
+  Video,
+  RefreshCw,
+  ImagePlus,
+} from 'lucide-react';
 import { Product } from '../../types';
 import { SellerProductPayload } from '../../services/sellerClient';
 import { isValidHttpImageUrl, validateProductFormInput } from './sellerUtils';
 import {
   PRODUCT_IMAGE_ACCEPT_ATTRIBUTE,
+  PRODUCT_VIDEO_ACCEPT_ATTRIBUTE,
   resolveCloudinaryUploadConfig,
+  resolveCloudinaryVideoUploadConfig,
   uploadProductImageToCloudinary,
+  uploadProductVideoToCloudinary,
   validateProductImageFile,
+  validateProductVideoFile,
 } from '../../services/productImageUploadService';
 
-type UploadTarget = 'primary' | 'secondary' | 'gallery';
+type UploadTarget = 'primary' | 'secondary' | 'gallery' | 'video';
 
 interface SlotUploadState {
   status: 'idle' | 'uploading' | 'success' | 'error';
@@ -64,9 +79,10 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   const [brand, setBrand] = useState('');
   const [sku, setSku] = useState('');
   const [stock, setStock] = useState('25');
-  const [image, setImage] = useState(DEFAULT_FALLBACK_IMAGE);
+  const [image, setImage] = useState('');
   const [secondaryImage, setSecondaryImage] = useState('');
-  const [galleryText, setGalleryText] = useState('');
+  const [galleryUrls, setGalleryUrls] = useState<string[]>([]);
+  const [videoUrl, setVideoUrl] = useState('');
   const [description, setDescription] = useState('');
   const [featuresText, setFeaturesText] = useState('');
   const [tagsText, setTagsText] = useState('');
@@ -74,27 +90,35 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
   const [secondaryPreviewFailed, setSecondaryPreviewFailed] = useState(false);
+  const [videoPreviewFailed, setVideoPreviewFailed] = useState(false);
   const [uploadStates, setUploadStates] = useState<Record<UploadTarget, SlotUploadState>>({
     primary: INITIAL_SLOT_STATE,
     secondary: INITIAL_SLOT_STATE,
     gallery: INITIAL_SLOT_STATE,
+    video: INITIAL_SLOT_STATE,
   });
 
+  const bulkPhotosInputRef = useRef<HTMLInputElement | null>(null);
   const primaryInputRef = useRef<HTMLInputElement | null>(null);
   const secondaryInputRef = useRef<HTMLInputElement | null>(null);
-  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryReplaceInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryReplaceIndexRef = useRef<number | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllersRef = useRef<Record<UploadTarget, AbortController | null>>({
     primary: null,
     secondary: null,
     gallery: null,
+    video: null,
   });
   const previewUrlsRef = useRef<Record<UploadTarget, string | undefined>>({
     primary: undefined,
     secondary: undefined,
     gallery: undefined,
+    video: undefined,
   });
 
   const cloudinaryConfig = resolveCloudinaryUploadConfig();
+  const cloudinaryVideoConfig = resolveCloudinaryVideoUploadConfig();
 
   const revokePreviewUrl = useCallback((target: UploadTarget) => {
     const existing = previewUrlsRef.current[target];
@@ -109,7 +133,7 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   }, []);
 
   const abortAllUploads = useCallback(() => {
-    (['primary', 'secondary', 'gallery'] as UploadTarget[]).forEach((target) => {
+    (['primary', 'secondary', 'gallery', 'video'] as UploadTarget[]).forEach((target) => {
       const ctrl = abortControllersRef.current[target];
       if (ctrl) {
         ctrl.abort();
@@ -134,10 +158,13 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
     setFormError(null);
     setPreviewFailed(false);
     setSecondaryPreviewFailed(false);
+    setVideoPreviewFailed(false);
+    galleryReplaceIndexRef.current = null;
     setUploadStates({
       primary: INITIAL_SLOT_STATE,
       secondary: INITIAL_SLOT_STATE,
       gallery: INITIAL_SLOT_STATE,
+      video: INITIAL_SLOT_STATE,
     });
 
     if (mode === 'edit' && initialProduct) {
@@ -157,9 +184,14 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
           ? initialProduct.stockCount
           : 25;
       setStock(String(initialStock));
-      setImage(initialProduct.image || DEFAULT_FALLBACK_IMAGE);
+      setImage(initialProduct.image || '');
       setSecondaryImage(initialProduct.secondaryImage || '');
-      setGalleryText(Array.isArray(initialProduct.gallery) ? initialProduct.gallery.join('\n') : '');
+      setGalleryUrls(
+        Array.isArray(initialProduct.gallery)
+          ? initialProduct.gallery.map((u) => String(u).trim()).filter(Boolean).slice(0, 8)
+          : []
+      );
+      setVideoUrl(initialProduct.videoUrl || '');
       setDescription(initialProduct.description || '');
       setFeaturesText(Array.isArray(initialProduct.features) ? initialProduct.features.join('\n') : '');
       setTagsText(Array.isArray(initialProduct.tags) ? initialProduct.tags.join(', ') : '');
@@ -172,9 +204,10 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
       setBrand(storeName || '');
       setSku('');
       setStock('25');
-      setImage(DEFAULT_FALLBACK_IMAGE);
+      setImage('');
       setSecondaryImage('');
-      setGalleryText('');
+      setGalleryUrls([]);
+      setVideoUrl('');
       setDescription('');
       setFeaturesText('');
       setTagsText('');
@@ -182,12 +215,6 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   }, [isOpen, mode, initialProduct, storeName, abortAllUploads]);
 
   if (!isOpen) return null;
-
-  const parseGalleryUrls = (): string[] =>
-    galleryText
-      .split(/[\n,]+/)
-      .map((u) => u.trim())
-      .filter(Boolean);
 
   const parseFeatures = (): string[] =>
     featuresText
@@ -289,7 +316,7 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
         [target]: {
           status: 'success',
           progress: 100,
-          message: 'Photo uploaded and HTTPS URL saved.',
+          message: target === 'primary' ? 'Primary photo uploaded.' : 'Secondary photo uploaded.',
         },
       }));
     } catch (err: any) {
@@ -302,7 +329,7 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
           : {
               status: 'error',
               progress: 0,
-              message: err?.message || 'Image upload failed. You can retry or enter an HTTPS URL.',
+              message: err?.message || 'Photo upload failed. Please try again.',
             },
       }));
     } finally {
@@ -312,7 +339,11 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
     }
   };
 
-  const handleGalleryUpload = async (files: FileList | null, inputEl: HTMLInputElement | null) => {
+  /**
+   * Handles the main "Upload Photos" multi-file picker:
+   * assigns the first photo to Primary if empty, then adds remaining photos to Gallery (max 8).
+   */
+  const handleBulkPhotosUpload = async (files: FileList | null, inputEl: HTMLInputElement | null) => {
     const pickedFiles = files ? Array.from(files) : [];
     if (inputEl) inputEl.value = '';
     if (pickedFiles.length === 0) return;
@@ -329,29 +360,33 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
       return;
     }
 
-    const existingUrls = parseGalleryUrls();
-    const remainingSlots = Math.max(0, 8 - existingUrls.length);
-    if (remainingSlots === 0) {
+    const needsPrimary = !image.trim();
+    const remainingGallerySlots = Math.max(0, 8 - galleryUrls.length);
+    const totalAvailableSlots = (needsPrimary ? 1 : 0) + remainingGallerySlots;
+
+    if (totalAvailableSlots === 0) {
       setUploadStates((prev) => ({
         ...prev,
         gallery: {
           status: 'error',
           progress: 0,
-          message: 'Gallery already has the maximum of 8 images. Remove a URL before uploading more.',
+          message: 'Primary and all 8 gallery slots are full. Remove or replace a photo first.',
         },
       }));
       return;
     }
 
-    const filesToUpload = pickedFiles.slice(0, remainingSlots);
+    const filesToUpload = pickedFiles.slice(0, totalAvailableSlots);
     const skippedCount = pickedFiles.length - filesToUpload.length;
 
     abortControllersRef.current.gallery?.abort();
     const controller = new AbortController();
     abortControllersRef.current.gallery = controller;
 
-    const uploadedUrls: string[] = [];
+    let assignedPrimaryUrl = '';
+    const uploadedGalleryUrls: string[] = [];
     const errors: string[] = [];
+    let primarySlotAssigned = !needsPrimary;
 
     for (let i = 0; i < filesToUpload.length; i++) {
       if (controller.signal.aborted) break;
@@ -391,8 +426,17 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
             }));
           },
         });
-        if (!existingUrls.includes(res.secureUrl) && !uploadedUrls.includes(res.secureUrl)) {
-          uploadedUrls.push(res.secureUrl);
+
+        if (!primarySlotAssigned) {
+          primarySlotAssigned = true;
+          assignedPrimaryUrl = res.secureUrl;
+          setImage(res.secureUrl);
+          setPreviewFailed(false);
+        } else if (
+          !galleryUrls.includes(res.secureUrl) &&
+          !uploadedGalleryUrls.includes(res.secureUrl)
+        ) {
+          uploadedGalleryUrls.push(res.secureUrl);
         }
       } catch (err: any) {
         if (err?.code === 'UPLOAD_CANCELLED') {
@@ -402,16 +446,16 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
       }
     }
 
-    if (uploadedUrls.length > 0) {
-      const nextGallery = [...existingUrls, ...uploadedUrls].slice(0, 8);
-      setGalleryText(nextGallery.join('\n'));
+    if (uploadedGalleryUrls.length > 0) {
+      setGalleryUrls((prev) => [...prev, ...uploadedGalleryUrls].slice(0, 8));
     }
+
+    const totalAdded = (assignedPrimaryUrl ? 1 : 0) + uploadedGalleryUrls.length;
 
     if (controller.signal.aborted) {
       setUploadStates((prev) => ({ ...prev, gallery: INITIAL_SLOT_STATE }));
     } else if (errors.length > 0) {
-      const partialNote =
-        uploadedUrls.length > 0 ? `Added ${uploadedUrls.length} photo(s). ` : '';
+      const partialNote = totalAdded > 0 ? `Uploaded ${totalAdded} photo(s). ` : '';
       setUploadStates((prev) => ({
         ...prev,
         gallery: {
@@ -420,21 +464,220 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
           message: `${partialNote}${errors[0]}`,
         },
       }));
-    } else if (uploadedUrls.length > 0) {
+    } else if (totalAdded > 0) {
       const skippedNote =
-        skippedCount > 0 ? ` (${skippedCount} skipped; max 8 gallery images)` : '';
+        skippedCount > 0 ? ` (${skippedCount} skipped; max 8 gallery photos)` : '';
       setUploadStates((prev) => ({
         ...prev,
         gallery: {
           status: 'success',
           progress: 100,
-          message: `Uploaded ${uploadedUrls.length} gallery photo(s)${skippedNote}.`,
+          message: `Uploaded ${totalAdded} photo(s)${skippedNote}.`,
         },
       }));
     }
 
     if (abortControllersRef.current.gallery === controller) {
       abortControllersRef.current.gallery = null;
+    }
+  };
+
+  const handleReplaceGalleryPhoto = async (
+    file: File | undefined,
+    inputEl: HTMLInputElement | null
+  ) => {
+    const targetIdx = galleryReplaceIndexRef.current;
+    galleryReplaceIndexRef.current = null;
+    if (inputEl) inputEl.value = '';
+    if (!file || targetIdx === null || targetIdx < 0 || targetIdx >= galleryUrls.length) return;
+
+    if (!cloudinaryConfig.configured) {
+      setUploadStates((prev) => ({
+        ...prev,
+        gallery: {
+          status: 'error',
+          progress: 0,
+          message: 'Direct image upload is disabled until Cloudinary configuration is added.',
+        },
+      }));
+      return;
+    }
+
+    const validation = await validateProductImageFile(file);
+    if (!validation.valid) {
+      setUploadStates((prev) => ({
+        ...prev,
+        gallery: {
+          status: 'error',
+          progress: 0,
+          message: validation.error || 'Invalid image file.',
+        },
+      }));
+      return;
+    }
+
+    abortControllersRef.current.gallery?.abort();
+    const controller = new AbortController();
+    abortControllersRef.current.gallery = controller;
+
+    setUploadStates((prev) => ({
+      ...prev,
+      gallery: {
+        status: 'uploading',
+        progress: 5,
+        message: `Replacing gallery photo ${targetIdx + 1}...`,
+      },
+    }));
+
+    try {
+      const res = await uploadProductImageToCloudinary(file, {
+        signal: controller.signal,
+        onProgress: (pct) => {
+          setUploadStates((prev) => ({
+            ...prev,
+            gallery: {
+              status: 'uploading',
+              progress: pct,
+              message: `Replacing gallery photo ${targetIdx + 1} (${pct}%)`,
+            },
+          }));
+        },
+      });
+
+      setGalleryUrls((prev) =>
+        prev.map((item, idx) => (idx === targetIdx ? res.secureUrl : item))
+      );
+
+      setUploadStates((prev) => ({
+        ...prev,
+        gallery: {
+          status: 'success',
+          progress: 100,
+          message: `Gallery photo ${targetIdx + 1} replaced.`,
+        },
+      }));
+    } catch (err: any) {
+      const isCancelled = err?.code === 'UPLOAD_CANCELLED';
+      setUploadStates((prev) => ({
+        ...prev,
+        gallery: isCancelled
+          ? INITIAL_SLOT_STATE
+          : {
+              status: 'error',
+              progress: 0,
+              message: err?.message || 'Failed to replace gallery photo.',
+            },
+      }));
+    } finally {
+      if (abortControllersRef.current.gallery === controller) {
+        abortControllersRef.current.gallery = null;
+      }
+    }
+  };
+
+  const handleVideoUpload = async (
+    file: File | undefined,
+    inputEl: HTMLInputElement | null
+  ) => {
+    if (inputEl) inputEl.value = '';
+    if (!file) return;
+
+    if (!cloudinaryVideoConfig.configured) {
+      setUploadStates((prev) => ({
+        ...prev,
+        video: {
+          status: 'error',
+          progress: 0,
+          message:
+            'Direct video upload is disabled until VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET is configured.',
+        },
+      }));
+      return;
+    }
+
+    const validation = await validateProductVideoFile(file);
+    if (!validation.valid) {
+      setUploadStates((prev) => ({
+        ...prev,
+        video: {
+          status: 'error',
+          progress: 0,
+          message: validation.error || 'Invalid video file.',
+        },
+      }));
+      return;
+    }
+
+    abortControllersRef.current.video?.abort();
+    const controller = new AbortController();
+    abortControllersRef.current.video = controller;
+
+    revokePreviewUrl('video');
+    let localObjUrl: string | undefined;
+    try {
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        localObjUrl = URL.createObjectURL(file);
+        previewUrlsRef.current.video = localObjUrl;
+      }
+    } catch {
+      localObjUrl = undefined;
+    }
+
+    setUploadStates((prev) => ({
+      ...prev,
+      video: {
+        status: 'uploading',
+        progress: 5,
+        message: `Uploading ${file.name}...`,
+        localPreviewUrl: localObjUrl,
+      },
+    }));
+
+    try {
+      const result = await uploadProductVideoToCloudinary(file, {
+        signal: controller.signal,
+        onProgress: (pct) => {
+          setUploadStates((prev) => ({
+            ...prev,
+            video: {
+              ...prev.video,
+              status: 'uploading',
+              progress: pct,
+              message: `Uploading ${file.name} (${pct}%)`,
+            },
+          }));
+        },
+      });
+
+      setVideoUrl(result.secureUrl);
+      setVideoPreviewFailed(false);
+      revokePreviewUrl('video');
+
+      setUploadStates((prev) => ({
+        ...prev,
+        video: {
+          status: 'success',
+          progress: 100,
+          message: 'Product video uploaded.',
+        },
+      }));
+    } catch (err: any) {
+      revokePreviewUrl('video');
+      const isCancelled = err?.code === 'UPLOAD_CANCELLED';
+      setUploadStates((prev) => ({
+        ...prev,
+        video: isCancelled
+          ? INITIAL_SLOT_STATE
+          : {
+              status: 'error',
+              progress: 0,
+              message: err?.message || 'Video upload failed. Please try again.',
+            },
+      }));
+    } finally {
+      if (abortControllersRef.current.video === controller) {
+        abortControllersRef.current.video = null;
+      }
     }
   };
 
@@ -448,25 +691,43 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
     setUploadStates((prev) => ({ ...prev, [target]: INITIAL_SLOT_STATE }));
   };
 
-  const handleRemoveGalleryUrl = (urlToRemove: string) => {
-    const remaining = parseGalleryUrls().filter((u) => u !== urlToRemove);
-    setGalleryText(remaining.join('\n'));
+  const handleRemovePrimaryPhoto = () => {
+    handleCancelUpload('primary');
+    setImage('');
+    setPreviewFailed(false);
+  };
+
+  const handleRemoveSecondaryPhoto = () => {
+    handleCancelUpload('secondary');
+    setSecondaryImage('');
+    setSecondaryPreviewFailed(false);
+  };
+
+  const handleRemoveGalleryPhoto = (indexToRemove: number) => {
+    setGalleryUrls((prev) => prev.filter((_, idx) => idx !== indexToRemove));
+  };
+
+  const handleRemoveVideo = () => {
+    handleCancelUpload('video');
+    setVideoUrl('');
+    setVideoPreviewFailed(false);
   };
 
   const isAnyUploading =
     uploadStates.primary.status === 'uploading' ||
     uploadStates.secondary.status === 'uploading' ||
-    uploadStates.gallery.status === 'uploading';
+    uploadStates.gallery.status === 'uploading' ||
+    uploadStates.video.status === 'uploading';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isAnyUploading) {
-      setFormError('Please wait for active image uploads to finish before saving.');
+      setFormError('Please wait for active photo or video uploads to finish before saving.');
       return;
     }
     setFormError(null);
 
-    const galleryUrls = parseGalleryUrls();
+    const cleanGallery = galleryUrls.map((u) => u.trim()).filter(Boolean).slice(0, 8);
     const features = parseFeatures();
     const tags = parseTags();
 
@@ -479,8 +740,9 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
       sku,
       stock,
       image,
-      secondaryImage,
-      galleryUrls,
+      secondaryImage: secondaryImage.trim() || undefined,
+      galleryUrls: cleanGallery,
+      videoUrl: videoUrl.trim() || undefined,
       description,
       features,
       tags,
@@ -505,8 +767,17 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
       category: category.trim(),
       brand: brand.trim() || storeName || 'Marketplace Merchant',
       image: image.trim() || DEFAULT_FALLBACK_IMAGE,
-      secondaryImage: secondaryImage.trim() || undefined,
-      gallery: galleryUrls,
+      secondaryImage: secondaryImage.trim()
+        ? secondaryImage.trim()
+        : mode === 'edit' && initialProduct?.secondaryImage
+        ? null
+        : undefined,
+      gallery: cleanGallery,
+      videoUrl: videoUrl.trim()
+        ? videoUrl.trim()
+        : mode === 'edit' && initialProduct?.videoUrl
+        ? null
+        : undefined,
       description: description.trim() || `${storeName || 'Verified Merchant'} official listing.`,
       stock: stockNum,
       sku: sku.trim() || undefined,
@@ -531,7 +802,15 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   const secondaryPreviewSrc =
     uploadStates.secondary.localPreviewUrl ||
     (isValidHttpImageUrl(secondaryImage) && !secondaryPreviewFailed ? secondaryImage.trim() : '');
-  const currentGalleryUrls = parseGalleryUrls();
+  const videoPreviewSrc =
+    uploadStates.video.localPreviewUrl ||
+    (isValidHttpImageUrl(videoUrl) && !videoPreviewFailed ? videoUrl.trim() : '');
+  const isPhotosBusy =
+    uploadStates.primary.status === 'uploading' ||
+    uploadStates.secondary.status === 'uploading' ||
+    uploadStates.gallery.status === 'uploading';
+  const remainingGalleryCount = Math.max(0, 8 - galleryUrls.length);
+  const canBulkUploadMore = !image.trim() || remainingGalleryCount > 0;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
@@ -687,270 +966,44 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
             </div>
           </div>
 
-          {/* Primary & Secondary Image + Mobile-Friendly Direct Upload */}
+          {/* Product Photos: Upload Photos (1 Primary, 1 Optional Secondary, Up to 8 Gallery) */}
           <div className="p-3 sm:p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60 space-y-3">
-            {!cloudinaryConfig.configured && (
-              <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
-                Direct device photo upload is disabled until Cloudinary upload configuration is supplied. Manual HTTPS image URLs remain active below.
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
-              <div className="sm:col-span-3 flex sm:flex-col items-center gap-3 sm:gap-2">
-                {primaryPreviewSrc ? (
-                  <img
-                    src={primaryPreviewSrc}
-                    alt="Product preview"
-                    onError={() => setPreviewFailed(true)}
-                    className="w-20 h-20 rounded-2xl object-cover border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shrink-0"
-                  />
-                ) : (
-                  <div className="w-20 h-20 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 flex flex-col items-center justify-center text-slate-400 shrink-0">
-                    <Package className="w-6 h-6" />
-                    <span className="text-[10px] mt-1">Preview</span>
-                  </div>
-                )}
-                {secondaryPreviewSrc && (
-                  <div className="flex items-center gap-1.5">
-                    <img
-                      src={secondaryPreviewSrc}
-                      alt="Secondary hover preview"
-                      onError={() => setSecondaryPreviewFailed(true)}
-                      className="w-10 h-10 rounded-xl object-cover border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                    <span className="text-[10px] text-slate-400 sm:hidden">Hover photo</span>
-                  </div>
-                )}
-              </div>
-
-              <div className="sm:col-span-9 space-y-3">
-                {/* Primary Image Field + Upload */}
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="font-bold text-slate-700 dark:text-slate-300">Primary Image URL *</label>
-                    {cloudinaryConfig.configured ? (
-                      <div className="flex items-center gap-2">
-                        <input
-                          ref={primaryInputRef}
-                          type="file"
-                          accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}
-                          onChange={(e) =>
-                            handleSingleSlotUpload('primary', e.target.files?.[0], primaryInputRef.current)
-                          }
-                          className="sr-only"
-                          aria-label="Upload primary product photo"
-                        />
-                        {uploadStates.primary.status === 'uploading' ? (
-                          <button
-                            type="button"
-                            onClick={() => handleCancelUpload('primary')}
-                            className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
-                          >
-                            Cancel Upload
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => primaryInputRef.current?.click()}
-                            className="min-h-[44px] sm:min-h-[34px] px-3.5 py-1.5 rounded-xl bg-[#ff6a00]/10 hover:bg-[#ff6a00]/20 text-[#ff6a00] border border-[#ff6a00]/30 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                          >
-                            <Upload className="w-3.5 h-3.5" />
-                            <span>Upload Photo</span>
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled
-                        aria-disabled="true"
-                        className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 opacity-60 cursor-not-allowed"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Upload Photo</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <input
-                    type="url"
-                    placeholder="https://..."
-                    value={image}
-                    onChange={(e) => {
-                      setImage(e.target.value);
-                      setPreviewFailed(false);
-                    }}
-                    className="w-full min-h-[42px] p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  />
-
-                  <p className="text-[10px] text-slate-400">
-                    Supports JPG, JPEG, PNG, WebP (max 10 MB) or enter any HTTPS image URL.
-                  </p>
-
-                  {uploadStates.primary.status === 'uploading' && (
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-[#ff6a00] font-semibold">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>{uploadStates.primary.message}</span>
-                        </span>
-                        <span className="tabular-nums">{uploadStates.primary.progress}%</span>
-                      </div>
-                      <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                        <div
-                          className="h-full bg-[#ff6a00] transition-all duration-200"
-                          style={{ width: `${uploadStates.primary.progress}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {uploadStates.primary.status === 'success' && (
-                    <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>{uploadStates.primary.message}</span>
-                    </div>
-                  )}
-
-                  {uploadStates.primary.status === 'error' && (
-                    <div className="flex items-start gap-1.5 text-[11px] text-rose-600 dark:text-rose-400 font-medium">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{uploadStates.primary.message}</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Secondary Image Field + Upload */}
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="font-bold text-slate-700 dark:text-slate-300">
-                      Secondary / Hover Image URL
-                    </label>
-                    {cloudinaryConfig.configured ? (
-                      <div className="flex items-center gap-2">
-                        <input
-                          ref={secondaryInputRef}
-                          type="file"
-                          accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}
-                          onChange={(e) =>
-                            handleSingleSlotUpload('secondary', e.target.files?.[0], secondaryInputRef.current)
-                          }
-                          className="sr-only"
-                          aria-label="Upload secondary product photo"
-                        />
-                        {uploadStates.secondary.status === 'uploading' ? (
-                          <button
-                            type="button"
-                            onClick={() => handleCancelUpload('secondary')}
-                            className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
-                          >
-                            Cancel Upload
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => secondaryInputRef.current?.click()}
-                            className="min-h-[44px] sm:min-h-[34px] px-3.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                          >
-                            <Upload className="w-3.5 h-3.5 text-[#ff6a00]" />
-                            <span>Upload Photo</span>
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled
-                        aria-disabled="true"
-                        className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 opacity-60 cursor-not-allowed"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Upload Photo</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <input
-                    type="url"
-                    placeholder="https://... (optional)"
-                    value={secondaryImage}
-                    onChange={(e) => {
-                      setSecondaryImage(e.target.value);
-                      setSecondaryPreviewFailed(false);
-                    }}
-                    className="w-full min-h-[42px] p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  />
-
-                  {uploadStates.secondary.status === 'uploading' && (
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-[#ff6a00] font-semibold">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>{uploadStates.secondary.message}</span>
-                        </span>
-                        <span className="tabular-nums">{uploadStates.secondary.progress}%</span>
-                      </div>
-                      <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
-                        <div
-                          className="h-full bg-[#ff6a00] transition-all duration-200"
-                          style={{ width: `${uploadStates.secondary.progress}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {uploadStates.secondary.status === 'success' && (
-                    <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>{uploadStates.secondary.message}</span>
-                    </div>
-                  )}
-
-                  {uploadStates.secondary.status === 'error' && (
-                    <div className="flex items-start gap-1.5 text-[11px] text-rose-600 dark:text-rose-400 font-medium">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{uploadStates.secondary.message}</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Additional Gallery URLs + Multi-Photo Upload */}
-          <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="font-bold text-slate-700 dark:text-slate-300">
-                Additional Gallery Image URLs (One URL per line or comma-separated, max 8)
-              </label>
+              <div>
+                <h4 className="font-bold text-slate-800 dark:text-slate-100">Product Photos</h4>
+                <p className="text-[10px] text-slate-400 mt-0.5">
+                  JPG, JPEG, PNG, WebP (max 10 MB each) &bull; 1 primary, 1 optional hover, up to 8 gallery ({galleryUrls.length}/8)
+                </p>
+              </div>
+
               {cloudinaryConfig.configured ? (
                 <div className="flex items-center gap-2">
                   <input
-                    ref={galleryInputRef}
+                    ref={bulkPhotosInputRef}
                     type="file"
                     multiple
                     accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}
-                    onChange={(e) => handleGalleryUpload(e.target.files, galleryInputRef.current)}
+                    onChange={(e) => handleBulkPhotosUpload(e.target.files, bulkPhotosInputRef.current)}
                     className="sr-only"
-                    aria-label="Upload gallery product photos"
+                    aria-label="Upload product photos"
                   />
                   {uploadStates.gallery.status === 'uploading' ? (
                     <button
                       type="button"
                       onClick={() => handleCancelUpload('gallery')}
-                      className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
+                      className="min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
                     >
                       Cancel Upload
                     </button>
                   ) : (
                     <button
                       type="button"
-                      disabled={currentGalleryUrls.length >= 8}
-                      onClick={() => galleryInputRef.current?.click()}
-                      className="min-h-[44px] sm:min-h-[34px] px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors"
+                      disabled={!canBulkUploadMore || isPhotosBusy}
+                      onClick={() => bulkPhotosInputRef.current?.click()}
+                      className="min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-xl bg-[#ff6a00] hover:bg-[#e05d00] disabled:opacity-45 text-white font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed transition-colors shadow-xs"
                     >
-                      <Upload className="w-3.5 h-3.5 text-[#ff6a00]" />
-                      <span>Upload Gallery Photos ({currentGalleryUrls.length}/8)</span>
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Upload Photos</span>
                     </button>
                   )}
                 </div>
@@ -959,22 +1012,240 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
                   type="button"
                   disabled
                   aria-disabled="true"
-                  className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 opacity-60 cursor-not-allowed"
+                  className="min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 opacity-60 cursor-not-allowed"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>Upload Gallery Photos</span>
+                  <span>Upload Photos</span>
                 </button>
               )}
             </div>
 
-            <textarea
-              rows={2}
-              placeholder="https://example.com/angle-1.jpg"
-              value={galleryText}
-              onChange={(e) => setGalleryText(e.target.value)}
-              className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+            {!cloudinaryConfig.configured && (
+              <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                Direct photo upload is disabled until Cloudinary upload configuration is supplied.
+              </div>
+            )}
+
+            {/* Hidden single-slot pickers for replacing/uploading individual slots */}
+            <input
+              ref={primaryInputRef}
+              type="file"
+              accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}
+              onChange={(e) =>
+                handleSingleSlotUpload('primary', e.target.files?.[0], primaryInputRef.current)
+              }
+              className="sr-only"
+              aria-label="Select primary product photo"
+            />
+            <input
+              ref={secondaryInputRef}
+              type="file"
+              accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}
+              onChange={(e) =>
+                handleSingleSlotUpload('secondary', e.target.files?.[0], secondaryInputRef.current)
+              }
+              className="sr-only"
+              aria-label="Select secondary product photo"
+            />
+            <input
+              ref={galleryReplaceInputRef}
+              type="file"
+              accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}
+              onChange={(e) =>
+                handleReplaceGalleryPhoto(e.target.files?.[0], galleryReplaceInputRef.current)
+              }
+              className="sr-only"
+              aria-label="Replace gallery product photo"
             />
 
+            {/* Primary & Secondary Slots */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Primary Photo Slot */}
+              <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-700 dark:text-slate-200 text-[11px]">
+                    Primary Photo
+                  </span>
+                  {!image.trim() && (
+                    <span className="text-[10px] text-slate-400">Optional for drafts</span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {primaryPreviewSrc ? (
+                    <img
+                      src={primaryPreviewSrc}
+                      alt="Primary product preview"
+                      onError={() => setPreviewFailed(true)}
+                      className="w-16 h-16 rounded-xl object-cover border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-16 h-16 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex flex-col items-center justify-center text-slate-400 shrink-0">
+                      <Package className="w-5 h-5" />
+                      <span className="text-[9px] mt-0.5">No photo</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                    {uploadStates.primary.status === 'uploading' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelUpload('primary')}
+                        className="min-h-[36px] px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!cloudinaryConfig.configured || isPhotosBusy}
+                          onClick={() => primaryInputRef.current?.click()}
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          <RefreshCw className="w-3 h-3 text-[#ff6a00]" />
+                          <span>{image.trim() ? 'Replace' : 'Select Photo'}</span>
+                        </button>
+                        {image.trim() && (
+                          <button
+                            type="button"
+                            onClick={handleRemovePrimaryPhoto}
+                            aria-label="Remove primary photo"
+                            className="min-h-[36px] px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {uploadStates.primary.status === 'uploading' && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-[#ff6a00] font-semibold">
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        <span className="truncate">{uploadStates.primary.message}</span>
+                      </span>
+                      <span className="tabular-nums">{uploadStates.primary.progress}%</span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                      <div
+                        className="h-full bg-[#ff6a00] transition-all duration-200"
+                        style={{ width: `${uploadStates.primary.progress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+                {uploadStates.primary.status === 'success' && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{uploadStates.primary.message}</span>
+                  </div>
+                )}
+                {uploadStates.primary.status === 'error' && (
+                  <div className="flex items-start gap-1.5 text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{uploadStates.primary.message}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Optional Secondary / Hover Photo Slot */}
+              <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-700 dark:text-slate-200 text-[11px]">
+                    Secondary / Hover Photo
+                  </span>
+                  <span className="text-[10px] text-slate-400">Optional</span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {secondaryPreviewSrc ? (
+                    <img
+                      src={secondaryPreviewSrc}
+                      alt="Secondary hover preview"
+                      onError={() => setSecondaryPreviewFailed(true)}
+                      className="w-16 h-16 rounded-xl object-cover border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-16 h-16 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex flex-col items-center justify-center text-slate-400 shrink-0">
+                      <ImagePlus className="w-5 h-5" />
+                      <span className="text-[9px] mt-0.5">Optional</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                    {uploadStates.secondary.status === 'uploading' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelUpload('secondary')}
+                        className="min-h-[36px] px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!cloudinaryConfig.configured || isPhotosBusy}
+                          onClick={() => secondaryInputRef.current?.click()}
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          <RefreshCw className="w-3 h-3 text-[#ff6a00]" />
+                          <span>{secondaryImage.trim() ? 'Replace' : 'Select Photo'}</span>
+                        </button>
+                        {secondaryImage.trim() && (
+                          <button
+                            type="button"
+                            onClick={handleRemoveSecondaryPhoto}
+                            aria-label="Remove secondary photo"
+                            className="min-h-[36px] px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {uploadStates.secondary.status === 'uploading' && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-[#ff6a00] font-semibold">
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        <span className="truncate">{uploadStates.secondary.message}</span>
+                      </span>
+                      <span className="tabular-nums">{uploadStates.secondary.progress}%</span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                      <div
+                        className="h-full bg-[#ff6a00] transition-all duration-200"
+                        style={{ width: `${uploadStates.secondary.progress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+                {uploadStates.secondary.status === 'success' && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{uploadStates.secondary.message}</span>
+                  </div>
+                )}
+                {uploadStates.secondary.status === 'error' && (
+                  <div className="flex items-start gap-1.5 text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{uploadStates.secondary.message}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Bulk / Gallery Upload Status */}
             {uploadStates.gallery.status === 'uploading' && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px] text-[#ff6a00] font-semibold">
@@ -1007,34 +1278,175 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
               </div>
             )}
 
-            {currentGalleryUrls.length > 0 && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                {currentGalleryUrls.map((url, idx) => (
-                  <div
-                    key={`${url}-${idx}`}
-                    className="relative w-14 h-14 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 group"
-                  >
-                    {isValidHttpImageUrl(url) ? (
-                      <img
-                        src={url}
-                        alt={`Gallery preview ${idx + 1}`}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-rose-500">
-                        <AlertTriangle className="w-4 h-4" />
+            {/* Gallery Previews (up to 8) with Replace & Remove */}
+            {galleryUrls.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-700/60">
+                <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                  Gallery Photos ({galleryUrls.length}/8)
+                </div>
+                <div className="flex flex-wrap gap-2.5">
+                  {galleryUrls.map((url, idx) => (
+                    <div
+                      key={`${url}-${idx}`}
+                      className="flex flex-col items-center gap-1 p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    >
+                      <div className="w-16 h-16 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800">
+                        {isValidHttpImageUrl(url) ? (
+                          <img
+                            src={url}
+                            alt={`Gallery preview ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-rose-500">
+                            <AlertTriangle className="w-4 h-4" />
+                          </div>
+                        )}
                       </div>
-                    )}
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={!cloudinaryConfig.configured || isPhotosBusy}
+                          onClick={() => {
+                            galleryReplaceIndexRef.current = idx;
+                            galleryReplaceInputRef.current?.click();
+                          }}
+                          aria-label={`Replace gallery image ${idx + 1}`}
+                          className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-[10px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          Replace
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveGalleryPhoto(idx)}
+                          aria-label={`Remove gallery image ${idx + 1}`}
+                          className="p-1 rounded bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-950 text-rose-600 dark:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Separate Product Video Upload (Cloudinary Unsigned Video Preset) */}
+          <div className="p-3 sm:p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="font-bold text-slate-800 dark:text-slate-100">
+                  Product Video (Optional)
+                </h4>
+                <p className="text-[10px] text-slate-400 mt-0.5">
+                  MP4, WebM, MOV, or M4V (max 50 MB)
+                </p>
+              </div>
+
+              {cloudinaryVideoConfig.configured ? (
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={videoInputRef}
+                    type="file"
+                    accept={PRODUCT_VIDEO_ACCEPT_ATTRIBUTE}
+                    onChange={(e) => handleVideoUpload(e.target.files?.[0], videoInputRef.current)}
+                    className="sr-only"
+                    aria-label="Upload product video"
+                  />
+                  {uploadStates.video.status === 'uploading' ? (
                     <button
                       type="button"
-                      onClick={() => handleRemoveGalleryUrl(url)}
-                      aria-label={`Remove gallery image ${idx + 1}`}
-                      className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center opacity-90 hover:bg-rose-600 cursor-pointer"
+                      onClick={() => handleCancelUpload('video')}
+                      className="min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold text-[11px] cursor-pointer"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      Cancel Upload
                     </button>
-                  </div>
-                ))}
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => videoInputRef.current?.click()}
+                        className="min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Video className="w-3.5 h-3.5 text-[#ff6a00]" />
+                        <span>{videoUrl.trim() ? 'Replace Video' : 'Upload Video'}</span>
+                      </button>
+                      {videoUrl.trim() && (
+                        <button
+                          type="button"
+                          onClick={handleRemoveVideo}
+                          aria-label="Remove product video"
+                          className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600 dark:text-rose-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-800 text-slate-400 border border-slate-200 dark:border-slate-700 font-bold text-[11px] inline-flex items-center gap-1.5 opacity-60 cursor-not-allowed"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Upload Video</span>
+                </button>
+              )}
+            </div>
+
+            {!cloudinaryVideoConfig.configured && (
+              <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                Direct video upload is disabled until VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET is configured.
+              </div>
+            )}
+
+            {uploadStates.video.status === 'uploading' && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-[#ff6a00] font-semibold">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>{uploadStates.video.message}</span>
+                  </span>
+                  <span className="tabular-nums">{uploadStates.video.progress}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                  <div
+                    className="h-full bg-[#ff6a00] transition-all duration-200"
+                    style={{ width: `${uploadStates.video.progress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {uploadStates.video.status === 'success' && (
+              <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{uploadStates.video.message}</span>
+              </div>
+            )}
+
+            {uploadStates.video.status === 'error' && (
+              <div className="flex items-start gap-1.5 text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{uploadStates.video.message}</span>
+              </div>
+            )}
+
+            {videoPreviewSrc && (
+              <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-black">
+                <video
+                  src={videoPreviewSrc}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onError={() => setVideoPreviewFailed(true)}
+                  className="w-full max-h-52 object-contain bg-black"
+                />
               </div>
             )}
           </div>
@@ -1096,7 +1508,9 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
               className="min-h-[42px] px-5 py-2.5 rounded-xl bg-[#ff6a00] hover:bg-[#e05d00] text-white font-bold cursor-pointer disabled:opacity-50 shadow-xs transition-colors"
             >
               {isAnyUploading
-                ? 'Uploading photo...'
+                ? uploadStates.video.status === 'uploading'
+                  ? 'Uploading video...'
+                  : 'Uploading photo...'
                 : submitting
                 ? mode === 'edit'
                   ? 'Saving Changes...'

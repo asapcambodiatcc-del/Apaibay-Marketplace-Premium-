@@ -23,8 +23,9 @@ export interface SellerProductPayload {
   category: string;
   brand?: string;
   image?: string;
-  secondaryImage?: string;
+  secondaryImage?: string | null;
   gallery?: string[];
+  videoUrl?: string | null;
   description?: string;
   stock?: number;
   sku?: string;

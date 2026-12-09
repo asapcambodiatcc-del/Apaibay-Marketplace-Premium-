@@ -12,11 +12,16 @@ import { AuthenticatedUser } from '../server/auth/roles';
 import { validateProductFormInput } from '../src/components/seller/sellerUtils';
 import {
   MAX_PRODUCT_IMAGE_BYTES,
+  MAX_PRODUCT_VIDEO_BYTES,
   PRODUCT_IMAGE_ACCEPT_ATTRIBUTE,
+  PRODUCT_VIDEO_ACCEPT_ATTRIBUTE,
   ProductImageFileLike,
   resolveCloudinaryUploadConfig,
+  resolveCloudinaryVideoUploadConfig,
   uploadProductImageToCloudinary,
+  uploadProductVideoToCloudinary,
   validateProductImageFile,
+  validateProductVideoFile,
 } from '../src/services/productImageUploadService';
 
 let passed = 0;
@@ -59,6 +64,20 @@ const WEBP_HEADER = [
   0x52, 0x49, 0x46, 0x46, // RIFF
   0x24, 0x00, 0x00, 0x00,
   0x57, 0x45, 0x42, 0x50, // WEBP
+];
+const MP4_HEADER = [
+  0x00, 0x00, 0x00, 0x18,
+  0x66, 0x74, 0x79, 0x70, // ftyp
+  0x6d, 0x70, 0x34, 0x32, // mp42
+];
+const WEBM_HEADER = [
+  0x1a, 0x45, 0xdf, 0xa3, // EBML
+  0x9f, 0x42, 0x86, 0x81,
+];
+const MOV_HEADER = [
+  0x00, 0x00, 0x00, 0x14,
+  0x66, 0x74, 0x79, 0x70, // ftyp
+  0x71, 0x74, 0x20, 0x20, // qt
 ];
 
 async function runTests() {
@@ -288,38 +307,270 @@ async function runTests() {
   }
   assert(insecureUrlCode === 'INVALID_RESPONSE_URL', 'Rejects non-HTTPS returned URLs');
 
-  // 4. Mobile file selection & modal fallback checks
-  console.log('\n4. Mobile Picker & SellerProductModal Graceful Fallback Verification');
+  // 4. Video upload configuration, validation, progress, errors & endpoint separation
+  console.log('\n4. Video Upload Config, Validation, Progress, Errors & Endpoint Separation');
+  const videoUnconfigured = resolveCloudinaryVideoUploadConfig({
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj',
+    VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+  });
+  assert(
+    !videoUnconfigured.configured && videoUnconfigured.uploadEndpoint === '',
+    'Video upload stays disabled cleanly when VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET is missing'
+  );
+
+  const imageStillConfigured = resolveCloudinaryUploadConfig({
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj',
+    VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+  });
+  assert(
+    imageStillConfigured.configured &&
+      imageStillConfigured.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlsj/image/upload' &&
+      imageStillConfigured.uploadPreset === 'apaibay_product_images',
+    'Existing image upload configuration (lm4tlsj + apaibay_product_images) remains intact'
+  );
+
+  const validVideoEnv = {
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj',
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
+  };
+  const videoCfg = resolveCloudinaryVideoUploadConfig(validVideoEnv);
+  assert(
+    videoCfg.configured &&
+      videoCfg.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlsj/video/upload' &&
+      !videoCfg.uploadEndpoint.includes('/image/upload') &&
+      videoCfg.uploadPreset === 'apaibay_product_videos',
+    'Video upload uses existing Cloud Name and strictly targets /video/upload (never /image/upload)'
+  );
+
+  assert(
+    (await validateProductVideoFile(makeMockImageFile('demo.mp4', 'video/mp4', MP4_HEADER, 1_500_000))).valid,
+    'Accepts valid MP4 video file'
+  );
+  assert(
+    (await validateProductVideoFile(makeMockImageFile('clip.webm', 'video/webm', WEBM_HEADER, 2_000_000))).valid,
+    'Accepts valid WebM video file'
+  );
+  assert(
+    (await validateProductVideoFile(makeMockImageFile('iphone.mov', 'video/quicktime', MOV_HEADER, 3_000_000))).valid,
+    'Accepts valid MOV video file'
+  );
+
+  const oversizedVideo = await validateProductVideoFile(
+    makeMockImageFile('huge.mp4', 'video/mp4', MP4_HEADER, MAX_PRODUCT_VIDEO_BYTES + 1)
+  );
+  assert(
+    !oversizedVideo.valid && oversizedVideo.code === 'FILE_TOO_LARGE',
+    'Rejects video exceeding 50 MB limit'
+  );
+
+  const wrongExtVideo = await validateProductVideoFile(
+    makeMockImageFile('photo.jpg', 'image/jpeg', JPEG_HEADER)
+  );
+  assert(
+    !wrongExtVideo.valid && wrongExtVideo.code === 'INVALID_FILE_EXTENSION',
+    'Rejects image file passed to video validator'
+  );
+
+  const spoofedVideo = await validateProductVideoFile(
+    makeMockImageFile('fake.mp4', 'video/mp4', [0x3c, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74, 0x3e])
+  );
+  assert(
+    !spoofedVideo.valid && spoofedVideo.code === 'INVALID_VIDEO_SIGNATURE',
+    'Rejects non-video payload disguised as .mp4'
+  );
+
+  const videoProgressEvents: number[] = [];
+  const uploadedVideoUrl =
+    'https://res.cloudinary.com/lm4tlsj/video/upload/v1733600000/products/demo_clip.mp4';
+  const videoUploadRes = await uploadProductVideoToCloudinary(
+    makeMockImageFile('product_demo.mp4', 'video/mp4', MP4_HEADER, 4_200_000),
+    {
+      env: validVideoEnv,
+      onProgress: (pct) => videoProgressEvents.push(pct),
+      transport: async ({ endpoint, uploadPreset, onProgress }) => {
+        assert(
+          endpoint === 'https://api.cloudinary.com/v1_1/lm4tlsj/video/upload' &&
+            !endpoint.includes('/image/upload') &&
+            uploadPreset === 'apaibay_product_videos',
+          'Video upload invokes /video/upload endpoint with separate unsigned video preset'
+        );
+        onProgress?.(30);
+        onProgress?.(75);
+        return {
+          status: 200,
+          body: {
+            secure_url: uploadedVideoUrl,
+            bytes: 3_900_000,
+            format: 'mp4',
+            duration: 14.5,
+          },
+        };
+      },
+    }
+  );
+  assert(
+    videoUploadRes.secureUrl === uploadedVideoUrl &&
+      videoProgressEvents.includes(5) &&
+      videoProgressEvents.includes(30) &&
+      videoProgressEvents.includes(75) &&
+      videoProgressEvents[videoProgressEvents.length - 1] === 100,
+    'Video upload tracks progress (5 -> 30 -> 75 -> 100%) and returns validated HTTPS URL'
+  );
+
+  let videoCloudErr = '';
+  try {
+    await uploadProductVideoToCloudinary(
+      makeMockImageFile('clip.mp4', 'video/mp4', MP4_HEADER),
+      {
+        env: validVideoEnv,
+        transport: async () => ({
+          status: 400,
+          body: { error: { message: 'Unsupported video preset configuration' } },
+        }),
+      }
+    );
+  } catch (err: any) {
+    videoCloudErr = err?.message || '';
+  }
+  assert(
+    videoCloudErr.includes('Unsupported video preset configuration'),
+    'Surfaces Cloudinary video upload error messages cleanly'
+  );
+
+  const emptyVideo = await validateProductVideoFile(
+    makeMockImageFile('empty.mp4', 'video/mp4', MP4_HEADER, 0)
+  );
+  assert(!emptyVideo.valid && emptyVideo.code === 'INVALID_FILE_SIZE', 'Rejects 0-byte empty video');
+
+  const videoMimeMismatch = await validateProductVideoFile(
+    makeMockImageFile('clip.webm', 'video/mp4', MP4_HEADER)
+  );
+  assert(
+    !videoMimeMismatch.valid && videoMimeMismatch.code === 'MIME_EXTENSION_MISMATCH',
+    'Rejects video extension/MIME mismatch'
+  );
+
+  let videoUnconfiguredCode = '';
+  let videoTransportCalled = false;
+  try {
+    await uploadProductVideoToCloudinary(
+      makeMockImageFile('demo.mp4', 'video/mp4', MP4_HEADER),
+      {
+        env: { VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj' },
+        transport: async () => {
+          videoTransportCalled = true;
+          return { status: 200, body: {} };
+        },
+      }
+    );
+  } catch (err: any) {
+    videoUnconfiguredCode = err?.code || '';
+  }
+  assert(
+    !videoTransportCalled && videoUnconfiguredCode === 'CLOUDINARY_VIDEO_NOT_CONFIGURED',
+    'Blocked video upload when VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET is missing without network calls'
+  );
+
+  let videoNetCode = '';
+  try {
+    await uploadProductVideoToCloudinary(
+      makeMockImageFile('demo.mp4', 'video/mp4', MP4_HEADER),
+      {
+        env: validVideoEnv,
+        transport: async () => {
+          throw new Error('Network offline');
+        },
+      }
+    );
+  } catch (err: any) {
+    videoNetCode = err?.code || '';
+  }
+  assert(videoNetCode === 'NETWORK_ERROR', 'Handles video upload network interruption with NETWORK_ERROR');
+
+  const videoAbortCtrl = new AbortController();
+  videoAbortCtrl.abort();
+  let videoAbortCode = '';
+  try {
+    await uploadProductVideoToCloudinary(
+      makeMockImageFile('demo.mp4', 'video/mp4', MP4_HEADER),
+      {
+        env: validVideoEnv,
+        signal: videoAbortCtrl.signal,
+        transport: async () => ({ status: 200, body: { secure_url: uploadedVideoUrl } }),
+      }
+    );
+  } catch (err: any) {
+    videoAbortCode = err?.code || '';
+  }
+  assert(videoAbortCode === 'UPLOAD_CANCELLED', 'Respects AbortSignal cancellation for video uploads');
+
+  let videoInsecureUrlCode = '';
+  try {
+    await uploadProductVideoToCloudinary(
+      makeMockImageFile('demo.mp4', 'video/mp4', MP4_HEADER),
+      {
+        env: validVideoEnv,
+        transport: async () => ({
+          status: 200,
+          body: { secure_url: 'http://res.cloudinary.com/lm4tlsj/video/upload/v1/demo.mp4' },
+        }),
+      }
+    );
+  } catch (err: any) {
+    videoInsecureUrlCode = err?.code || '';
+  }
+  assert(videoInsecureUrlCode === 'INVALID_RESPONSE_URL', 'Rejects non-HTTPS video URLs from Cloudinary');
+
+  // 5. SellerProductModal URL input removal & mobile Upload Photos + Upload Video UI checks
+  console.log('\n5. SellerProductModal URL Input Removal & Photo/Video Picker Verification');
   const modalSrc = fs.readFileSync(
     path.resolve('src/components/seller/SellerProductModal.tsx'),
     'utf8'
   );
   assert(
-    PRODUCT_IMAGE_ACCEPT_ATTRIBUTE === 'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp',
-    'Accept attribute covers JPG, JPEG, PNG, and WebP for Android and desktop pickers'
+    !modalSrc.includes('type="url"') &&
+      !modalSrc.includes('galleryText') &&
+      !modalSrc.includes('Primary Image URL') &&
+      !modalSrc.includes('Secondary / Hover Image URL') &&
+      !modalSrc.includes('Additional Gallery Image URLs'),
+    'SellerProductModal exposes zero visible URL input fields'
+  );
+  assert(
+    PRODUCT_IMAGE_ACCEPT_ATTRIBUTE === 'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp' &&
+      PRODUCT_VIDEO_ACCEPT_ATTRIBUTE.includes('video/mp4') &&
+      PRODUCT_VIDEO_ACCEPT_ATTRIBUTE.includes('video/webm') &&
+      PRODUCT_VIDEO_ACCEPT_ATTRIBUTE.includes('video/quicktime'),
+    'Accept attributes cover supported images and videos for Android and desktop pickers'
   );
   assert(
     modalSrc.includes('accept={PRODUCT_IMAGE_ACCEPT_ATTRIBUTE}') &&
+      modalSrc.includes('accept={PRODUCT_VIDEO_ACCEPT_ATTRIBUTE}') &&
       !modalSrc.includes('capture='),
-    'Modal file inputs support Android gallery & camera choice without forcing capture='
+    'Modal photo and video pickers support Android gallery & camera choice without forcing capture='
   );
   assert(
-    modalSrc.includes('min-h-[44px]') && modalSrc.includes('multiple'),
-    'Modal uses >=44px mobile touch targets and supports multi-photo gallery selection'
+    modalSrc.includes('Upload Photos') &&
+      modalSrc.includes('Upload Video') &&
+      modalSrc.includes('min-h-[44px]') &&
+      modalSrc.includes('multiple') &&
+      modalSrc.includes('<video'),
+    'Modal provides Upload Photos & Upload Video buttons, >=44px mobile targets, multi-select, and video preview'
   );
   assert(
-    modalSrc.includes('cloudinaryConfig.configured') &&
-      modalSrc.includes('type="url"') &&
-      modalSrc.includes('value={image}') &&
-      modalSrc.includes('value={secondaryImage}') &&
-      modalSrc.includes('value={galleryText}'),
-    'Manual HTTPS URL inputs remain intact and active when Cloudinary upload is unconfigured'
+    modalSrc.includes('handleRemovePrimaryPhoto') &&
+      modalSrc.includes('handleRemoveSecondaryPhoto') &&
+      modalSrc.includes('handleRemoveGalleryPhoto') &&
+      modalSrc.includes('handleReplaceGalleryPhoto') &&
+      modalSrc.includes('handleRemoveVideo'),
+    'Modal supports removing and replacing primary, secondary, gallery photos, and video'
   );
 
-  // 5. End-to-end URL persistence through existing create/edit APIs
-  console.log('\n5. Uploaded & Manual HTTPS URLs Through Existing Create/Edit Product APIs');
-  const secondaryUploadedUrl = 'https://res.cloudinary.com/apaibay-media-demo/image/upload/v1733580001/products/hover_xyz.jpg';
-  const manualHttpsUrl = 'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?w=800';
+  // 6. End-to-end internal Cloudinary image + video URL persistence through product APIs
+  console.log('\n6. Internal Cloudinary Image & Video URL Persistence Through Create/Edit APIs');
+  const secondaryUploadedUrl =
+    'https://res.cloudinary.com/lm4tlsj/image/upload/v1733580001/products/hover_xyz.jpg';
+  const galleryUploadedUrl =
+    'https://res.cloudinary.com/lm4tlsj/image/upload/v1733580002/products/angle_1.webp';
 
   assert(
     validateProductFormInput({
@@ -330,10 +581,24 @@ async function runTests() {
       stock: '10',
       image: uploadedUrl,
       secondaryImage: secondaryUploadedUrl,
-      galleryUrls: [uploadedUrl, manualHttpsUrl],
+      galleryUrls: [uploadedUrl, galleryUploadedUrl],
+      videoUrl: uploadedVideoUrl,
       status: 'active',
     }) === null,
-    'Client form validation accepts Cloudinary uploaded HTTPS URLs alongside manual HTTPS URLs'
+    'Client form validation accepts Cloudinary uploaded image URLs and videoUrl'
+  );
+
+  assert(
+    validateProductFormInput({
+      name: 'Kampot Silk Scarf',
+      price: '29.00',
+      category: 'fashion',
+      stock: '10',
+      image: uploadedUrl,
+      videoUrl: 'javascript:alert(1)',
+      status: 'active',
+    }) !== null,
+    'Client form validation rejects unsafe non-http(s) videoUrl'
   );
 
   clearServerFirestoreTestStore();
@@ -381,7 +646,8 @@ async function runTests() {
         stock: 10,
         image: uploadedUrl,
         secondaryImage: secondaryUploadedUrl,
-        gallery: [uploadedUrl, manualHttpsUrl],
+        gallery: [uploadedUrl, galleryUploadedUrl],
+        videoUrl: uploadedVideoUrl,
         status: 'active',
       }),
     });
@@ -390,27 +656,67 @@ async function runTests() {
       createRes.status === 201 &&
         createJson.product?.image === uploadedUrl &&
         createJson.product?.secondaryImage === secondaryUploadedUrl &&
-        createJson.product?.gallery?.length === 2,
-      'POST /api/commerce/products persists uploaded Cloudinary URLs + manual URLs cleanly'
+        createJson.product?.gallery?.length === 2 &&
+        createJson.product?.videoUrl === uploadedVideoUrl,
+      'POST /api/commerce/products persists Cloudinary image URLs and videoUrl internally'
+    );
+
+    const badVideoCreateRes = await fetch(`${baseUrl}/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': JSON.stringify(sellerUser) },
+      body: JSON.stringify({
+        name: 'Bad Video Product',
+        price: 15,
+        category: 'fashion',
+        stock: 5,
+        image: uploadedUrl,
+        videoUrl: 'javascript:alert(1)',
+        status: 'draft',
+      }),
+    });
+    assert(
+      badVideoCreateRes.status === 400,
+      'POST /api/commerce/products rejects invalid non-http(s) videoUrl'
     );
 
     const prodId = createJson.product.id;
-    const newUploadedGalleryUrl = 'https://res.cloudinary.com/apaibay-media-demo/image/upload/v1733580005/products/detail_3.png';
+    const newUploadedGalleryUrl =
+      'https://res.cloudinary.com/lm4tlsj/image/upload/v1733580005/products/detail_3.png';
+    const replacedVideoUrl =
+      'https://res.cloudinary.com/lm4tlsj/video/upload/v1733600009/products/demo_v2.webm';
     const patchRes = await fetch(`${baseUrl}/products/${prodId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', 'x-test-user': JSON.stringify(sellerUser) },
       body: JSON.stringify({
-        image: manualHttpsUrl,
-        gallery: [uploadedUrl, manualHttpsUrl, newUploadedGalleryUrl],
+        image: galleryUploadedUrl,
+        gallery: [uploadedUrl, galleryUploadedUrl, newUploadedGalleryUrl],
+        videoUrl: replacedVideoUrl,
       }),
     });
     const patchJson = await patchRes.json();
     assert(
       patchRes.status === 200 &&
-        patchJson.product?.image === manualHttpsUrl &&
+        patchJson.product?.image === galleryUploadedUrl &&
         patchJson.product?.gallery?.length === 3 &&
-        patchJson.product?.gallery?.[2] === newUploadedGalleryUrl,
-      'PATCH /api/commerce/products/:id updates primary and gallery URLs cleanly in edit flow'
+        patchJson.product?.gallery?.[2] === newUploadedGalleryUrl &&
+        patchJson.product?.videoUrl === replacedVideoUrl,
+      'PATCH /api/commerce/products/:id updates images and replaces videoUrl cleanly'
+    );
+
+    const removeMediaRes = await fetch(`${baseUrl}/products/${prodId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': JSON.stringify(sellerUser) },
+      body: JSON.stringify({
+        secondaryImage: null,
+        videoUrl: null,
+      }),
+    });
+    const removeMediaJson = await removeMediaRes.json();
+    assert(
+      removeMediaRes.status === 200 &&
+        removeMediaJson.product?.secondaryImage === null &&
+        removeMediaJson.product?.videoUrl === null,
+      'PATCH /api/commerce/products/:id clears removed secondaryImage and videoUrl cleanly'
     );
   } finally {
     server.close();

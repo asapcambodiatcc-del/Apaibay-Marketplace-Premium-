@@ -103,6 +103,7 @@ export interface ProductFormDraft {
   image: string;
   secondaryImage?: string;
   galleryUrls?: string[];
+  videoUrl?: string;
   description?: string;
   features?: string[];
   tags?: string[];
@@ -161,6 +162,10 @@ export function validateProductFormInput(draft: ProductFormDraft): string | null
         return 'All gallery image URLs must start with http:// or https://.';
       }
     }
+  }
+
+  if (draft.videoUrl && draft.videoUrl.trim() && !isValidHttpImageUrl(draft.videoUrl)) {
+    return 'Product video URL must start with http:// or https://.';
   }
 
   if (draft.description && draft.description.trim().length > 4000) {

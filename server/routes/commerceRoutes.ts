@@ -1076,6 +1076,9 @@ router.post('/products', verifyFirebaseUser, productMutationRateLimiter, async (
     if (v.secondaryImage) {
       productPayload.secondaryImage = v.secondaryImage;
     }
+    if (v.videoUrl) {
+      productPayload.videoUrl = v.videoUrl;
+    }
 
     const prodRef = doc(db, 'products', prodId);
     await setDoc(prodRef, productPayload);

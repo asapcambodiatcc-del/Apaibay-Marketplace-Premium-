@@ -20,6 +20,26 @@ export const ALLOWED_PRODUCT_IMAGE_EXTENSIONS = new Set([
 export const PRODUCT_IMAGE_ACCEPT_ATTRIBUTE =
   'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp';
 
+export const MAX_PRODUCT_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB per video
+export const MAX_PRODUCT_VIDEO_MB = 50;
+
+export const ALLOWED_PRODUCT_VIDEO_MIME_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-m4v',
+]);
+
+export const ALLOWED_PRODUCT_VIDEO_EXTENSIONS = new Set([
+  'mp4',
+  'webm',
+  'mov',
+  'm4v',
+]);
+
+export const PRODUCT_VIDEO_ACCEPT_ATTRIBUTE =
+  'video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v';
+
 export interface CloudinaryUploadConfig {
   configured: boolean;
   cloudName: string;
@@ -41,6 +61,7 @@ export interface CloudinaryUploadResponse {
   format?: string;
   width?: number;
   height?: number;
+  duration?: number;
 }
 
 export interface CloudinaryTransportParams {
@@ -74,6 +95,7 @@ declare global {
   interface ImportMetaEnv {
     readonly VITE_CLOUDINARY_CLOUD_NAME?: string;
     readonly VITE_CLOUDINARY_UPLOAD_PRESET?: string;
+    readonly VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET?: string;
   }
   interface ImportMeta {
     readonly env?: ImportMetaEnv;
@@ -88,6 +110,7 @@ function getDefaultClientEnv(): Record<string, any> {
     return {
       VITE_CLOUDINARY_CLOUD_NAME: import.meta.env.VITE_CLOUDINARY_CLOUD_NAME,
       VITE_CLOUDINARY_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET,
+      VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET,
     };
   } catch {
     return {};
@@ -114,6 +137,31 @@ export function resolveCloudinaryUploadConfig(
     uploadPreset: configured ? rawUploadPreset : '',
     uploadEndpoint: configured
       ? `https://api.cloudinary.com/v1_1/${encodeURIComponent(rawCloudName)}/image/upload`
+      : '',
+  };
+}
+
+/**
+ * Resolves optional Cloudinary direct video upload configuration from Vite client env.
+ * Uses ONLY non-secret public identifiers (`VITE_CLOUDINARY_CLOUD_NAME` and `VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET`)
+ * and strictly targets Cloudinary's `/video/upload` endpoint (never `/image/upload`).
+ */
+export function resolveCloudinaryVideoUploadConfig(
+  env: Record<string, any> = getDefaultClientEnv()
+): CloudinaryUploadConfig {
+  const rawCloudName = String(env?.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
+  const rawVideoPreset = String(env?.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET || '').trim();
+
+  const cloudValid = SAFE_CLOUD_NAME_REGEX.test(rawCloudName);
+  const presetValid = SAFE_PRESET_NAME_REGEX.test(rawVideoPreset);
+  const configured = cloudValid && presetValid;
+
+  return {
+    configured,
+    cloudName: configured ? rawCloudName : '',
+    uploadPreset: configured ? rawVideoPreset : '',
+    uploadEndpoint: configured
+      ? `https://api.cloudinary.com/v1_1/${encodeURIComponent(rawCloudName)}/video/upload`
       : '',
   };
 }
@@ -475,5 +523,237 @@ export async function uploadProductImageToCloudinary(
     format: typeof res.body?.format === 'string' ? res.body.format : undefined,
     width: typeof res.body?.width === 'number' ? res.body.width : undefined,
     height: typeof res.body?.height === 'number' ? res.body.height : undefined,
+  };
+}
+
+function isVideoMimeCompatibleWithExtension(mimeType: string, ext: string): boolean {
+  if (ext === 'mp4') {
+    return mimeType === 'video/mp4';
+  }
+  if (ext === 'm4v') {
+    return mimeType === 'video/x-m4v' || mimeType === 'video/mp4';
+  }
+  if (ext === 'webm') {
+    return mimeType === 'video/webm';
+  }
+  if (ext === 'mov') {
+    return mimeType === 'video/quicktime' || mimeType === 'video/mp4';
+  }
+  return false;
+}
+
+export function validateProductVideoFileMetadata(
+  file: Pick<ProductImageFileLike, 'name' | 'type' | 'size'>
+): { valid: boolean; code?: string; error?: string } {
+  if (!file) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE',
+      error: 'Please select a video file to upload.',
+    };
+  }
+
+  const ext = getImageExtension(file.name);
+  if (!ext || !ALLOWED_PRODUCT_VIDEO_EXTENSIONS.has(ext)) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE_EXTENSION',
+      error: 'Only MP4, WebM, MOV, and M4V video files are supported.',
+    };
+  }
+
+  const normalizedMime = String(file.type || '').toLowerCase().trim();
+  if (!ALLOWED_PRODUCT_VIDEO_MIME_TYPES.has(normalizedMime)) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE_MIME',
+      error: `Unsupported video type${normalizedMime ? ` (${normalizedMime})` : ''}. Please choose an MP4, WebM, or MOV video.`,
+    };
+  }
+
+  if (!isVideoMimeCompatibleWithExtension(normalizedMime, ext)) {
+    return {
+      valid: false,
+      code: 'MIME_EXTENSION_MISMATCH',
+      error: `File extension (.${ext}) does not match video MIME type (${normalizedMime}).`,
+    };
+  }
+
+  if (typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size <= 0) {
+    return {
+      valid: false,
+      code: 'INVALID_FILE_SIZE',
+      error: 'The selected video file appears to be empty or corrupted.',
+    };
+  }
+
+  if (file.size > MAX_PRODUCT_VIDEO_BYTES) {
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+    return {
+      valid: false,
+      code: 'FILE_TOO_LARGE',
+      error: `Video size (${sizeMb} MB) exceeds the ${MAX_PRODUCT_VIDEO_MB} MB maximum limit.`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export function verifyProductVideoMagicBytes(bytes: Uint8Array, mimeType: string): boolean {
+  const normalizedMime = String(mimeType || '').toLowerCase().trim();
+  if (bytes.length < 8) return false;
+
+  if (normalizedMime === 'video/webm') {
+    return (
+      bytes[0] === 0x1a &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0xdf &&
+      bytes[3] === 0xa3
+    );
+  }
+
+  if (
+    normalizedMime === 'video/mp4' ||
+    normalizedMime === 'video/x-m4v' ||
+    normalizedMime === 'video/quicktime'
+  ) {
+    const boxType = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+    if (normalizedMime === 'video/quicktime') {
+      return (
+        boxType === 'ftyp' ||
+        boxType === 'moov' ||
+        boxType === 'mdat' ||
+        boxType === 'wide' ||
+        boxType === 'free' ||
+        boxType === 'skip'
+      );
+    }
+    return boxType === 'ftyp';
+  }
+
+  return false;
+}
+
+export async function validateProductVideoFile(
+  file: ProductImageFileLike
+): Promise<{ valid: boolean; code?: string; error?: string }> {
+  const metaCheck = validateProductVideoFileMetadata(file);
+  if (!metaCheck.valid) {
+    return metaCheck;
+  }
+
+  try {
+    let headerBuffer: ArrayBuffer | null = null;
+    if (typeof file.slice === 'function') {
+      const sliced = file.slice(0, 16);
+      if (sliced && typeof sliced.arrayBuffer === 'function') {
+        headerBuffer = await sliced.arrayBuffer();
+      }
+    } else if (typeof file.arrayBuffer === 'function') {
+      headerBuffer = await file.arrayBuffer();
+    }
+
+    if (headerBuffer) {
+      const bytes = new Uint8Array(headerBuffer);
+      if (!verifyProductVideoMagicBytes(bytes, file.type)) {
+        return {
+          valid: false,
+          code: 'INVALID_VIDEO_SIGNATURE',
+          error: 'File content does not appear to be a valid MP4, WebM, or MOV video.',
+        };
+      }
+    }
+  } catch {
+    return {
+      valid: false,
+      code: 'FILE_READ_FAILED',
+      error: 'Unable to read the selected video file. Please try selecting it again.',
+    };
+  }
+
+  return { valid: true };
+}
+
+export async function uploadProductVideoToCloudinary(
+  file: ProductImageFileLike,
+  options?: {
+    env?: Record<string, any>;
+    onProgress?: (percent: number) => void;
+    signal?: AbortSignal;
+    transport?: CloudinaryUploadTransport;
+    timeoutMs?: number;
+  }
+): Promise<CloudinaryUploadResponse> {
+  const config = resolveCloudinaryVideoUploadConfig(options?.env);
+  if (!config.configured) {
+    throw new ProductImageUploadError(
+      'CLOUDINARY_VIDEO_NOT_CONFIGURED',
+      'Direct video upload is disabled until VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET is supplied.'
+    );
+  }
+
+  if (!config.uploadEndpoint.endsWith('/video/upload') || config.uploadEndpoint.includes('/image/upload')) {
+    throw new ProductImageUploadError(
+      'INVALID_VIDEO_ENDPOINT',
+      'Video uploads must use Cloudinary video upload endpoint.'
+    );
+  }
+
+  const validation = await validateProductVideoFile(file);
+  if (!validation.valid) {
+    throw new ProductImageUploadError(
+      validation.code || 'INVALID_VIDEO_FILE',
+      validation.error || 'Selected video file is invalid.'
+    );
+  }
+
+  if (options?.signal?.aborted) {
+    throw new ProductImageUploadError('UPLOAD_CANCELLED', 'Video upload was cancelled.');
+  }
+
+  options?.onProgress?.(5);
+
+  const transport = options?.transport || defaultXhrTransport;
+  const timeoutMs = options?.timeoutMs ?? 180_000;
+
+  let res: { status: number; body: any };
+  try {
+    res = await transport({
+      endpoint: config.uploadEndpoint,
+      cloudName: config.cloudName,
+      uploadPreset: config.uploadPreset,
+      file,
+      onProgress: options?.onProgress,
+      signal: options?.signal,
+      timeoutMs,
+    });
+  } catch (err: any) {
+    if (err instanceof ProductImageUploadError) {
+      throw err;
+    }
+    throw new ProductImageUploadError(
+      'NETWORK_ERROR',
+      err?.message || 'Network interruption during video upload.'
+    );
+  }
+
+  if (res.status < 200 || res.status >= 300) {
+    const remoteMsg =
+      typeof res.body?.error?.message === 'string' && res.body.error.message.trim()
+        ? res.body.error.message.trim()
+        : `Video upload failed with status ${res.status}.`;
+    throw new ProductImageUploadError('CLOUDINARY_UPLOAD_FAILED', remoteMsg);
+  }
+
+  const secureUrl = validateCloudinarySecureUrl(res.body?.secure_url);
+  options?.onProgress?.(100);
+
+  return {
+    secureUrl,
+    bytes: typeof res.body?.bytes === 'number' ? res.body.bytes : undefined,
+    format: typeof res.body?.format === 'string' ? res.body.format : undefined,
+    width: typeof res.body?.width === 'number' ? res.body.width : undefined,
+    height: typeof res.body?.height === 'number' ? res.body.height : undefined,
+    duration: typeof res.body?.duration === 'number' ? res.body.duration : undefined,
   };
 }
