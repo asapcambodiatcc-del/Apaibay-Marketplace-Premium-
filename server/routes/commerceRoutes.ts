@@ -19,6 +19,7 @@ import {
   where,
   runTransactionWithRetry,
   firebaseConfig,
+  PersistenceError,
 } from '../repositories/serverFirestore';
 import { telemetryService } from '../monitoring/telemetryService';
 import { SellerLedgerService } from '../commerce/sellerLedgerService';
@@ -358,7 +359,7 @@ router.patch('/products/:productId/inventory', verifyFirebaseUser, productMutati
       inStock: stock > 0,
     });
   } catch (err: any) {
-    if (err instanceof CommerceError) {
+    if (err instanceof CommerceError || err instanceof PersistenceError) {
       res.status(err.statusCode).json({
         success: false,
         error: { code: err.code, message: err.message },
@@ -575,7 +576,7 @@ router.post('/sellers/apply', verifyFirebaseUser, sellerApplyRateLimiter, async 
       },
     });
   } catch (err: any) {
-    if (err instanceof CommerceError) {
+    if (err instanceof CommerceError || err instanceof PersistenceError) {
       res.status(err.statusCode).json({
         success: false,
         error: { code: err.code, message: err.message },
@@ -636,6 +637,13 @@ router.get('/sellers/me', verifyFirebaseUser, async (req: Request, res: Response
       },
     });
   } catch (err: any) {
+    if (err instanceof PersistenceError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: { code: err.code, message: err.message },
+      });
+      return;
+    }
     console.error('[CommerceRoutes] /sellers/me error:', err?.message || err);
     res.status(500).json({
       success: false,
@@ -1031,13 +1039,24 @@ router.post('/products', verifyFirebaseUser, productMutationRateLimiter, async (
       return;
     }
 
+    const headerIdem =
+      typeof req.headers['idempotency-key'] === 'string'
+        ? req.headers['idempotency-key'].trim()
+        : '';
+    const bodyIdem =
+      typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+    const effectiveIdemKey = (headerIdem || bodyIdem)
+      .replace(/[^a-zA-Z0-9._:-]/g, '_')
+      .slice(0, 128);
+    const idemDocId = effectiveIdemKey ? `product_create_${user.uid}_${effectiveIdemKey}` : '';
+
     const v = validation.data;
     const prodId = `prod_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     const baseSlug = v.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const uniqueSlug = `${baseSlug || 'product'}-${prodId.slice(-5)}`;
 
-    const productPayload: Record<string, any> = {
+    const newProductPayload: Record<string, any> = {
       id: prodId,
       name: v.name,
       slug: uniqueSlug,
@@ -1074,20 +1093,65 @@ router.post('/products', verifyFirebaseUser, productMutationRateLimiter, async (
     };
 
     if (v.secondaryImage) {
-      productPayload.secondaryImage = v.secondaryImage;
+      newProductPayload.secondaryImage = v.secondaryImage;
     }
     if (v.videoUrl) {
-      productPayload.videoUrl = v.videoUrl;
+      newProductPayload.videoUrl = v.videoUrl;
     }
 
-    const prodRef = doc(db, 'products', prodId);
-    await setDoc(prodRef, productPayload);
+    const txResult = await runTransactionWithRetry(db, async (tx) => {
+      if (idemDocId) {
+        const idemRef = doc(db, 'idempotency_keys', idemDocId);
+        const idemSnap = await tx.get(idemRef);
+        if (idemSnap.exists()) {
+          const idemData = idemSnap.data() as any;
+          if (idemData.uid === user.uid && idemData.productId) {
+            const existingProdRef = doc(db, 'products', String(idemData.productId));
+            const existingProdSnap = await tx.get(existingProdRef);
+            if (existingProdSnap.exists()) {
+              return {
+                productPayload: { id: existingProdSnap.id, ...existingProdSnap.data() },
+                _idempotentReplay: true,
+              };
+            }
+            if (idemData.product) {
+              return {
+                productPayload: idemData.product,
+                _idempotentReplay: true,
+              };
+            }
+          }
+        }
+      }
 
-    res.status(201).json({
-      success: true,
-      product: productPayload,
+      const prodRef = doc(db, 'products', prodId);
+      tx.set(prodRef, newProductPayload);
+      if (idemDocId) {
+        tx.set(doc(db, 'idempotency_keys', idemDocId), {
+          uid: user.uid,
+          route: 'POST /api/commerce/products',
+          productId: prodId,
+          product: newProductPayload,
+          createdAt: now,
+        });
+      }
+
+      return { productPayload: newProductPayload, _idempotentReplay: false };
     });
-  } catch {
+
+    res.status(txResult._idempotentReplay ? 200 : 201).json({
+      success: true,
+      product: txResult.productPayload,
+      ...(txResult._idempotentReplay ? { _idempotentReplay: true } : {}),
+    });
+  } catch (err: any) {
+    if (err instanceof CommerceError || err instanceof PersistenceError) {
+      res.status(err.statusCode).json({
+        success: false,
+        error: { code: err.code, message: err.message },
+      });
+      return;
+    }
     res.status(500).json({
       success: false,
       error: { code: 'PRODUCT_CREATION_FAILED', message: 'Failed to create product listing.' },
@@ -1169,7 +1233,7 @@ router.patch('/products/:productId', verifyFirebaseUser, productMutationRateLimi
       product: updatedProduct,
     });
   } catch (err: any) {
-    if (err instanceof CommerceError) {
+    if (err instanceof CommerceError || err instanceof PersistenceError) {
       res.status(err.statusCode).json({
         success: false,
         error: { code: err.code, message: err.message },
@@ -1261,7 +1325,7 @@ router.post('/products/:productId/archive', verifyFirebaseUser, productMutationR
       product: archiveResult.product,
     });
   } catch (err: any) {
-    if (err instanceof CommerceError) {
+    if (err instanceof CommerceError || err instanceof PersistenceError) {
       res.status(err.statusCode).json({
         success: false,
         error: { code: err.code, message: err.message },

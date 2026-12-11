@@ -11,6 +11,7 @@ import {
 import { AuthenticatedUser } from '../server/auth/roles';
 import { validateProductFormInput } from '../src/components/seller/sellerUtils';
 import {
+  buildUnsignedUploadFormData,
   MAX_PRODUCT_IMAGE_BYTES,
   MAX_PRODUCT_VIDEO_BYTES,
   PRODUCT_IMAGE_ACCEPT_ATTRIBUTE,
@@ -254,6 +255,54 @@ async function runTests() {
     'Surfaces Cloudinary error messages cleanly on HTTP failure'
   );
 
+  // Unsigned FormData check: only file + upload_preset, never api_key/api_secret/signature
+  const unsignedFile =
+    typeof File !== 'undefined'
+      ? new File([new Uint8Array(JPEG_HEADER)], 'test.jpg', { type: 'image/jpeg' })
+      : new Blob([new Uint8Array(JPEG_HEADER)], { type: 'image/jpeg' });
+  const unsignedFd = buildUnsignedUploadFormData(
+    unsignedFile as unknown as ProductImageFileLike,
+    'apaibay_product_images'
+  );
+  const fdKeys = Array.from(unsignedFd.keys());
+  assert(
+    fdKeys.length === 2 &&
+      fdKeys.includes('file') &&
+      fdKeys.includes('upload_preset') &&
+      !fdKeys.includes('api_key') &&
+      !fdKeys.includes('api_secret') &&
+      !fdKeys.includes('signature') &&
+      unsignedFd.get('upload_preset') === 'apaibay_product_images',
+    'Unsigned FormData includes only file and upload_preset (no api_key, api_secret, or signature)'
+  );
+
+  // Cloudinary 401 Unknown API key diagnostic (image)
+  let image401Msg = '';
+  try {
+    await uploadProductImageToCloudinary(
+      makeMockImageFile('photo.png', 'image/png', PNG_HEADER),
+      {
+        env: {
+          VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
+          VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+        },
+        transport: async () => ({
+          status: 401,
+          body: { error: { message: 'Unknown API key ' } },
+        }),
+      }
+    );
+  } catch (err: any) {
+    image401Msg = err?.message || '';
+  }
+  assert(
+    image401Msg.includes('lm4tlscj') &&
+      image401Msg.includes('apaibay_product_images') &&
+      image401Msg.includes('VITE_CLOUDINARY_CLOUD_NAME') &&
+      image401Msg.includes('Unsigned uploads do not use a frontend API key'),
+    'Translates Cloudinary 401 Unknown API key on image upload into actionable Cloud Name / preset message'
+  );
+
   // Network interruption
   let networkErrCode = '';
   try {
@@ -310,7 +359,7 @@ async function runTests() {
   // 4. Video upload configuration, validation, progress, errors & endpoint separation
   console.log('\n4. Video Upload Config, Validation, Progress, Errors & Endpoint Separation');
   const videoUnconfigured = resolveCloudinaryVideoUploadConfig({
-    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj',
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
     VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
   });
   assert(
@@ -319,24 +368,24 @@ async function runTests() {
   );
 
   const imageStillConfigured = resolveCloudinaryUploadConfig({
-    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj',
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
     VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
   });
   assert(
     imageStillConfigured.configured &&
-      imageStillConfigured.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlsj/image/upload' &&
+      imageStillConfigured.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/image/upload' &&
       imageStillConfigured.uploadPreset === 'apaibay_product_images',
-    'Existing image upload configuration (lm4tlsj + apaibay_product_images) remains intact'
+    'Existing image upload configuration (lm4tlscj + apaibay_product_images) remains intact'
   );
 
   const validVideoEnv = {
-    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj',
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
     VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
   };
   const videoCfg = resolveCloudinaryVideoUploadConfig(validVideoEnv);
   assert(
     videoCfg.configured &&
-      videoCfg.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlsj/video/upload' &&
+      videoCfg.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/video/upload' &&
       !videoCfg.uploadEndpoint.includes('/image/upload') &&
       videoCfg.uploadPreset === 'apaibay_product_videos',
     'Video upload uses existing Cloud Name and strictly targets /video/upload (never /image/upload)'
@@ -381,7 +430,7 @@ async function runTests() {
 
   const videoProgressEvents: number[] = [];
   const uploadedVideoUrl =
-    'https://res.cloudinary.com/lm4tlsj/video/upload/v1733600000/products/demo_clip.mp4';
+    'https://res.cloudinary.com/lm4tlscj/video/upload/v1733600000/products/demo_clip.mp4';
   const videoUploadRes = await uploadProductVideoToCloudinary(
     makeMockImageFile('product_demo.mp4', 'video/mp4', MP4_HEADER, 4_200_000),
     {
@@ -389,7 +438,7 @@ async function runTests() {
       onProgress: (pct) => videoProgressEvents.push(pct),
       transport: async ({ endpoint, uploadPreset, onProgress }) => {
         assert(
-          endpoint === 'https://api.cloudinary.com/v1_1/lm4tlsj/video/upload' &&
+          endpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/video/upload' &&
             !endpoint.includes('/image/upload') &&
             uploadPreset === 'apaibay_product_videos',
           'Video upload invokes /video/upload endpoint with separate unsigned video preset'
@@ -437,6 +486,29 @@ async function runTests() {
     'Surfaces Cloudinary video upload error messages cleanly'
   );
 
+  let video401Err = '';
+  try {
+    await uploadProductVideoToCloudinary(
+      makeMockImageFile('clip.mp4', 'video/mp4', MP4_HEADER),
+      {
+        env: validVideoEnv,
+        transport: async () => ({
+          status: 401,
+          body: { error: { message: 'Unknown API key ' } },
+        }),
+      }
+    );
+  } catch (err: any) {
+    video401Err = err?.message || '';
+  }
+  assert(
+    video401Err.includes('lm4tlscj') &&
+      video401Err.includes('apaibay_product_videos') &&
+      video401Err.includes('VITE_CLOUDINARY_CLOUD_NAME') &&
+      video401Err.includes('Unsigned uploads do not use a frontend API key'),
+    'Translates Cloudinary 401 Unknown API key on video upload into actionable Cloud Name / preset message'
+  );
+
   const emptyVideo = await validateProductVideoFile(
     makeMockImageFile('empty.mp4', 'video/mp4', MP4_HEADER, 0)
   );
@@ -456,7 +528,7 @@ async function runTests() {
     await uploadProductVideoToCloudinary(
       makeMockImageFile('demo.mp4', 'video/mp4', MP4_HEADER),
       {
-        env: { VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlsj' },
+        env: { VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj' },
         transport: async () => {
           videoTransportCalled = true;
           return { status: 200, body: {} };
@@ -512,7 +584,7 @@ async function runTests() {
         env: validVideoEnv,
         transport: async () => ({
           status: 200,
-          body: { secure_url: 'http://res.cloudinary.com/lm4tlsj/video/upload/v1/demo.mp4' },
+          body: { secure_url: 'http://res.cloudinary.com/lm4tlscj/video/upload/v1/demo.mp4' },
         }),
       }
     );
@@ -568,9 +640,9 @@ async function runTests() {
   // 6. End-to-end internal Cloudinary image + video URL persistence through product APIs
   console.log('\n6. Internal Cloudinary Image & Video URL Persistence Through Create/Edit APIs');
   const secondaryUploadedUrl =
-    'https://res.cloudinary.com/lm4tlsj/image/upload/v1733580001/products/hover_xyz.jpg';
+    'https://res.cloudinary.com/lm4tlscj/image/upload/v1733580001/products/hover_xyz.jpg';
   const galleryUploadedUrl =
-    'https://res.cloudinary.com/lm4tlsj/image/upload/v1733580002/products/angle_1.webp';
+    'https://res.cloudinary.com/lm4tlscj/image/upload/v1733580002/products/angle_1.webp';
 
   assert(
     validateProductFormInput({
@@ -681,9 +753,9 @@ async function runTests() {
 
     const prodId = createJson.product.id;
     const newUploadedGalleryUrl =
-      'https://res.cloudinary.com/lm4tlsj/image/upload/v1733580005/products/detail_3.png';
+      'https://res.cloudinary.com/lm4tlscj/image/upload/v1733580005/products/detail_3.png';
     const replacedVideoUrl =
-      'https://res.cloudinary.com/lm4tlsj/video/upload/v1733600009/products/demo_v2.webm';
+      'https://res.cloudinary.com/lm4tlscj/video/upload/v1733600009/products/demo_v2.webm';
     const patchRes = await fetch(`${baseUrl}/products/${prodId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', 'x-test-user': JSON.stringify(sellerUser) },

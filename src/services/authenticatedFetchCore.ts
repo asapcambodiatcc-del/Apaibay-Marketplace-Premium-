@@ -1,3 +1,5 @@
+import { isProxyWarmupHtml } from './httpResponse';
+
 export const SESSION_EXPIRED_EVENT = 'apaibay:auth-session-expired';
 
 export interface AuthSessionEventDetail {
@@ -102,6 +104,20 @@ function isTransientHttpStatus(status: number): boolean {
   return status === 408 || status === 502 || status === 503 || status === 504;
 }
 
+async function isTransientWarmupResponse(res: Response): Promise<boolean> {
+  const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/html')) {
+    return false;
+  }
+  try {
+    const cloned = res.clone();
+    const text = await cloned.text();
+    return isProxyWarmupHtml(text);
+  } catch {
+    return false;
+  }
+}
+
 function shouldRetryTransient(method: string, options?: AuthenticatedFetchOptions): boolean {
   const upper = (method || 'GET').toUpperCase();
   if (upper === 'GET' || upper === 'HEAD') return true;
@@ -186,8 +202,11 @@ export async function executeAuthenticatedFetch(params: ExecuteAuthenticatedFetc
 
   let hasAttemptedTokenRefresh = false;
   let transientAttempt = 0;
+  let warmupAttempt = 0;
   const allowTransientRetry = shouldRetryTransient(method, options);
   const maxTransient = allowTransientRetry ? Math.max(0, maxTransientRetries) : 0;
+  const maxWarmupRetries =
+    allowTransientRetry && maxTransient > 0 ? Math.max(maxTransient, 3) : 0;
 
   while (true) {
     const mergedHeaders = new Headers(rawHeaders || {});
@@ -201,6 +220,7 @@ export async function executeAuthenticatedFetch(params: ExecuteAuthenticatedFetc
         fetchImpl,
         url,
         {
+          credentials: 'same-origin',
           ...restInit,
           method,
           headers: mergedHeaders,
@@ -266,6 +286,13 @@ export async function executeAuthenticatedFetch(params: ExecuteAuthenticatedFetc
     if (isTransientHttpStatus(response.status) && transientAttempt < maxTransient) {
       transientAttempt++;
       await sleepMs(300 * transientAttempt);
+      continue;
+    }
+
+    // Handle proxy warmup HTML pages (e.g. nginx converting 502/503/504 into HTTP 200 /warmup.html during backend restart)
+    if (warmupAttempt < maxWarmupRetries && (await isTransientWarmupResponse(response))) {
+      warmupAttempt++;
+      await sleepMs(600 * warmupAttempt);
       continue;
     }
 

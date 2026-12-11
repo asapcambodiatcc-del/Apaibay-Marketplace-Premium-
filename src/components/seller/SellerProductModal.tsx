@@ -45,7 +45,10 @@ interface SellerProductModalProps {
   storeName: string;
   initialProduct?: Product | null;
   onClose: () => void;
-  onSubmit: (payload: SellerProductPayload) => Promise<void>;
+  onSubmit: (
+    payload: SellerProductPayload,
+    options?: { idempotencyKey?: string }
+  ) => Promise<void>;
 }
 
 const DEFAULT_FALLBACK_IMAGE = 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=800';
@@ -116,6 +119,8 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
     gallery: undefined,
     video: undefined,
   });
+  const createIdempotencyKeyRef = useRef<string | null>(null);
+  const lastCreateFingerprintRef = useRef<string | null>(null);
 
   const cloudinaryConfig = resolveCloudinaryUploadConfig();
   const cloudinaryVideoConfig = resolveCloudinaryVideoUploadConfig();
@@ -152,9 +157,13 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       abortAllUploads();
+      createIdempotencyKeyRef.current = null;
+      lastCreateFingerprintRef.current = null;
       return;
     }
     abortAllUploads();
+    createIdempotencyKeyRef.current = null;
+    lastCreateFingerprintRef.current = null;
     setFormError(null);
     setPreviewFailed(false);
     setSecondaryPreviewFailed(false);
@@ -786,9 +795,21 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
       status,
     };
 
+    let idempotencyKey: string | undefined;
+    if (mode === 'create') {
+      const fingerprint = JSON.stringify(payload);
+      if (!createIdempotencyKeyRef.current || lastCreateFingerprintRef.current !== fingerprint) {
+        lastCreateFingerprintRef.current = fingerprint;
+        createIdempotencyKeyRef.current = `prod_idem_${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 10)}`;
+      }
+      idempotencyKey = createIdempotencyKeyRef.current;
+    }
+
     try {
       setSubmitting(true);
-      await onSubmit(payload);
+      await onSubmit(payload, idempotencyKey ? { idempotencyKey } : undefined);
     } catch (err: any) {
       setFormError(err?.message || 'Unable to save product listing. Please review your inputs.');
     } finally {

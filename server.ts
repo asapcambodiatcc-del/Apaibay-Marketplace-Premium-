@@ -162,7 +162,7 @@ async function startServer() {
     }
 
     res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type,Authorization,Idempotency-Key');
+    res.header('Access-Control-Allow-Headers', 'Content-Type,Authorization,Idempotency-Key,Accept');
     if (req.method === 'OPTIONS') {
       if (isProd && requestOrigin && !isCorsOriginAllowed(requestOrigin, true)) {
         res.sendStatus(403);
@@ -312,6 +312,17 @@ async function startServer() {
   app.use('/api/payments', paymentRoutes);
   app.use('/api/admin', adminRoutes);
 
+  // Ensure unmatched /api/* endpoints ALWAYS return valid JSON 404 instead of falling through to SPA HTML
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: {
+        code: 'API_ROUTE_NOT_FOUND',
+        message: `API endpoint not found: ${req.method} ${req.originalUrl || req.path}`,
+      },
+    });
+  });
+
   // Vite middleware for development vs static files for production
   if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {
     const vitePromise = createViteServer({
@@ -336,6 +347,16 @@ async function startServer() {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({
+          success: false,
+          error: {
+            code: 'API_ROUTE_NOT_FOUND',
+            message: `API endpoint not found: ${req.method} ${req.originalUrl || req.path}`,
+          },
+        });
+        return;
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
@@ -349,9 +370,30 @@ async function startServer() {
     if (res.headersSent) {
       return next(err);
     }
-    res.status(err?.statusCode || 500).json({
+    const statusCode =
+      typeof err?.statusCode === 'number'
+        ? err.statusCode
+        : typeof err?.status === 'number'
+        ? err.status
+        : 500;
+    const errCode =
+      err?.type === 'entity.too.large'
+        ? 'PAYLOAD_TOO_LARGE'
+        : err?.type === 'entity.parse.failed'
+        ? 'INVALID_JSON_PAYLOAD'
+        : typeof err?.code === 'string' && err.code
+        ? err.code
+        : 'INTERNAL_SERVER_ERROR';
+    const errMessage =
+      process.env.NODE_ENV === 'production' && statusCode >= 500
+        ? 'Internal server error.'
+        : String(err?.message || err || 'Request processing failed.');
+    res.status(statusCode).json({
       success: false,
-      error: process.env.NODE_ENV === 'production' ? 'Internal server error.' : String(err?.message || err),
+      error: {
+        code: errCode,
+        message: errMessage,
+      },
     });
   });
 

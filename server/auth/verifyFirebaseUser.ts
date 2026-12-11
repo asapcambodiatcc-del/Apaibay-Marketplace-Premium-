@@ -8,6 +8,8 @@ import {
   evaluateAdminCredentialState,
   isAdminCredentialsConfigured,
   hasTestAdminAuthVerifierOverride,
+  runWithRequestUserAuth,
+  PersistenceError,
 } from '../repositories/serverFirestore';
 import { AuthenticatedUser, UserRole, CanonicalRole, AdminPermission, BOOTSTRAP_ADMIN_EMAIL, hasPermission, normalizeRole } from './roles';
 import { telemetryService } from '../monitoring/telemetryService';
@@ -170,7 +172,57 @@ export async function validateFirebaseIdTokenDetailed(
   // 5. Cryptographic verification & revocation check via Firebase Admin Auth SDK
   // NEVER fall back to trusting unverified JWT claims on error.
   try {
-    const decoded = await getAdminAuth().verifyIdToken(token, true);
+    let decoded: any;
+    const skipRevocationLookupInPreview =
+      !usingTestVerifier &&
+      process.env.NODE_ENV !== 'production' &&
+      credEval.state === 'missing';
+
+    if (skipRevocationLookupInPreview) {
+      // Uncredentialed dev/preview cannot call Firebase Auth Admin IAM (getUser);
+      // still cryptographically verify Google RS256 signature & token claims.
+      decoded = await getAdminAuth().verifyIdToken(token, false);
+    } else {
+      try {
+        decoded = await getAdminAuth().verifyIdToken(token, true);
+      } catch (primaryErr: any) {
+        const primaryCode = String(primaryErr?.code || '');
+        const primaryMsg = String(primaryErr?.message || '').toLowerCase();
+        const isTokenRejected =
+          primaryCode === 'auth/id-token-revoked' ||
+          primaryCode === 'auth/user-disabled' ||
+          primaryCode === 'auth/id-token-expired' ||
+          primaryCode === 'auth/argument-error' ||
+          primaryMsg.includes('has been revoked') ||
+          primaryMsg.includes('expired') ||
+          primaryMsg.includes('signature');
+
+        const isRevocationIamUnavailable =
+          !isTokenRejected &&
+          process.env.NODE_ENV !== 'production' &&
+          credEval.state === 'missing' &&
+          (primaryCode === 'app/no-app' ||
+            primaryCode === 'app/invalid-credential' ||
+            primaryCode === 'auth/invalid-credential' ||
+            primaryCode === 'auth/insufficient-permission' ||
+            primaryCode === 'auth/project-not-found' ||
+            primaryCode === 'auth/internal-error' ||
+            primaryMsg.includes('credential') ||
+            primaryMsg.includes('default credentials') ||
+            primaryMsg.includes('service account') ||
+            primaryMsg.includes('identitytoolkit') ||
+            primaryMsg.includes('access token') ||
+            primaryMsg.includes('metadata') ||
+            primaryMsg.includes('permission'));
+
+        if (!isRevocationIamUnavailable) {
+          throw primaryErr;
+        }
+
+        // Revocation lookup requires Firebase Auth IAM; still cryptographically verify RS256 signature & claims without IAM.
+        decoded = await getAdminAuth().verifyIdToken(token, false);
+      }
+    }
     if (!decoded || !decoded.uid || decoded.uid !== tokenUid) {
       return {
         valid: false,
@@ -479,7 +531,10 @@ export async function verifyFirebaseUser(req: Request, res: Response, next: Next
       return;
     }
 
-    const resolved = await resolveUserRoles(validated.uid, validated.email, validated.emailVerified);
+    const resolved = await runWithRequestUserAuth(
+      { uid: validated.uid, token },
+      () => resolveUserRoles(validated.uid, validated.email, validated.emailVerified)
+    );
 
     if (resolved.accountStatus === 'suspended') {
       telemetryService.recordAuthFailure('ACCOUNT_SUSPENDED', endpointPath, { uid: validated.uid });
@@ -501,15 +556,30 @@ export async function verifyFirebaseUser(req: Request, res: Response, next: Next
       ...resolved,
     };
 
-    next();
-  } catch (err) {
-    telemetryService.recordAuthFailure('AUTH_SERVICE_UNAVAILABLE', endpointPath);
+    runWithRequestUserAuth({ uid: validated.uid, token }, () => {
+      next();
+    });
+  } catch (err: any) {
+    const isClientPersistenceErr =
+      err instanceof PersistenceError && err.statusCode >= 400 && err.statusCode < 500;
+    const errStatus = isClientPersistenceErr ? err.statusCode : 503;
+    const errCode = isClientPersistenceErr
+      ? errStatus === 401
+        ? 'INVALID_TOKEN'
+        : errStatus === 403
+        ? 'FORBIDDEN'
+        : err.code || 'ACCOUNT_VERIFICATION_FAILED'
+      : 'AUTH_SERVICE_UNAVAILABLE';
+    telemetryService.recordAuthFailure(errStatus === 503 ? 'AUTH_SERVICE_UNAVAILABLE' : 'FORBIDDEN', endpointPath);
     telemetryService.recordError('verify_firebase_user_exception', err, { path: endpointPath });
-    res.status(503).json({
+    res.status(errStatus).json({
       success: false,
       error: {
-        code: 'AUTH_SERVICE_UNAVAILABLE',
-        message: 'Authentication verification encountered a transient error. Please retry.',
+        code: errCode,
+        message:
+          errStatus === 503
+            ? 'Authentication verification encountered a transient error. Please retry.'
+            : err?.message || 'Unable to verify account permissions.',
         retryWithRefresh: false,
       },
     });
@@ -536,7 +606,10 @@ export async function optionalFirebaseUser(req: Request, res: Response, next: Ne
     try {
       const validated = await validateFirebaseIdToken(bearer.token);
       if (validated) {
-        const resolved = await resolveUserRoles(validated.uid, validated.email, validated.emailVerified);
+        const resolved = await runWithRequestUserAuth(
+          { uid: validated.uid, token: bearer.token },
+          () => resolveUserRoles(validated.uid, validated.email, validated.emailVerified)
+        );
         if (resolved.accountStatus !== 'suspended') {
           req.user = {
             uid: validated.uid,
@@ -544,6 +617,10 @@ export async function optionalFirebaseUser(req: Request, res: Response, next: Ne
             emailVerified: validated.emailVerified,
             ...resolved,
           };
+          runWithRequestUserAuth({ uid: validated.uid, token: bearer.token }, () => {
+            next();
+          });
+          return;
         }
       }
     } catch {

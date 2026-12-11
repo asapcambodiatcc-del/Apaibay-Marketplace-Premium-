@@ -343,6 +343,37 @@ export function validateCloudinarySecureUrl(rawUrl: unknown): string {
   return trimmed;
 }
 
+export function buildUnsignedUploadFormData(
+  file: ProductImageFileLike,
+  uploadPreset: string
+): FormData {
+  // Unsigned preset upload: ONLY send file + upload_preset (never api_key, api_secret, signature, or custom public_id)
+  const formData = new FormData();
+  formData.append('file', file as unknown as Blob, file.name);
+  formData.append('upload_preset', uploadPreset);
+  return formData;
+}
+
+export function buildCloudinaryUploadErrorMessage(
+  status: number,
+  remoteMsg: string,
+  config: Pick<CloudinaryUploadConfig, 'cloudName' | 'uploadPreset'>,
+  mediaLabel: 'image' | 'video'
+): string {
+  const cleanedRemote = String(remoteMsg || '').trim();
+  if (status === 401 || /unknown api key/i.test(cleanedRemote)) {
+    return (
+      `Cloudinary rejected the ${mediaLabel} upload for cloud "${config.cloudName}" ` +
+      `(HTTP ${status || 401}: Unknown API key). Unsigned uploads do not use a frontend API key — ` +
+      `verify VITE_CLOUDINARY_CLOUD_NAME matches your exact Cloudinary Cloud Name and that preset "${config.uploadPreset}" is set to Unsigned.`
+    );
+  }
+  if (cleanedRemote) {
+    return cleanedRemote;
+  }
+  return `${mediaLabel === 'video' ? 'Video' : 'Image'} upload failed with status ${status}.`;
+}
+
 const defaultXhrTransport: CloudinaryUploadTransport = ({
   endpoint,
   uploadPreset,
@@ -363,7 +394,7 @@ const defaultXhrTransport: CloudinaryUploadTransport = ({
     }
 
     if (signal?.aborted) {
-      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.'));
+      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Upload was cancelled.'));
       return;
     }
 
@@ -381,7 +412,7 @@ const defaultXhrTransport: CloudinaryUploadTransport = ({
       settled = true;
       cleanup();
       xhr.abort();
-      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.'));
+      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Upload was cancelled.'));
     };
 
     if (signal) {
@@ -418,7 +449,7 @@ const defaultXhrTransport: CloudinaryUploadTransport = ({
       reject(
         new ProductImageUploadError(
           'NETWORK_ERROR',
-          'Network connection was interrupted while uploading. Please try again or paste an HTTPS URL.'
+          'Network connection was interrupted while uploading. Please try again.'
         )
       );
     };
@@ -430,7 +461,7 @@ const defaultXhrTransport: CloudinaryUploadTransport = ({
       reject(
         new ProductImageUploadError(
           'UPLOAD_TIMEOUT',
-          'Image upload timed out. Please check your connection and try again.'
+          'Upload timed out. Please check your connection and try again.'
         )
       );
     };
@@ -439,13 +470,10 @@ const defaultXhrTransport: CloudinaryUploadTransport = ({
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Image upload was cancelled.'));
+      reject(new ProductImageUploadError('UPLOAD_CANCELLED', 'Upload was cancelled.'));
     };
 
-    // Unsigned preset upload: ONLY send file + upload_preset (never api_key, api_secret, or custom public_id)
-    const formData = new FormData();
-    formData.append('file', file as unknown as Blob, file.name);
-    formData.append('upload_preset', uploadPreset);
+    const formData = buildUnsignedUploadFormData(file, uploadPreset);
     xhr.send(formData);
   });
 };
@@ -507,11 +535,15 @@ export async function uploadProductImageToCloudinary(
   }
 
   if (res.status < 200 || res.status >= 300) {
-    const remoteMsg =
-      typeof res.body?.error?.message === 'string' && res.body.error.message.trim()
-        ? res.body.error.message.trim()
-        : `Upload failed with status ${res.status}.`;
-    throw new ProductImageUploadError('CLOUDINARY_UPLOAD_FAILED', remoteMsg);
+    const rawRemoteMsg =
+      typeof res.body?.error?.message === 'string' ? res.body.error.message : '';
+    const message = buildCloudinaryUploadErrorMessage(
+      res.status,
+      rawRemoteMsg,
+      config,
+      'image'
+    );
+    throw new ProductImageUploadError('CLOUDINARY_UPLOAD_FAILED', message);
   }
 
   const secureUrl = validateCloudinarySecureUrl(res.body?.secure_url);
@@ -738,11 +770,15 @@ export async function uploadProductVideoToCloudinary(
   }
 
   if (res.status < 200 || res.status >= 300) {
-    const remoteMsg =
-      typeof res.body?.error?.message === 'string' && res.body.error.message.trim()
-        ? res.body.error.message.trim()
-        : `Video upload failed with status ${res.status}.`;
-    throw new ProductImageUploadError('CLOUDINARY_UPLOAD_FAILED', remoteMsg);
+    const rawRemoteMsg =
+      typeof res.body?.error?.message === 'string' ? res.body.error.message : '';
+    const message = buildCloudinaryUploadErrorMessage(
+      res.status,
+      rawRemoteMsg,
+      config,
+      'video'
+    );
+    throw new ProductImageUploadError('CLOUDINARY_UPLOAD_FAILED', message);
   }
 
   const secureUrl = validateCloudinarySecureUrl(res.body?.secure_url);

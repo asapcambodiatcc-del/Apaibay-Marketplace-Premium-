@@ -579,7 +579,10 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
     setShowProductModal(true);
   };
 
-  const handleSaveProductModal = async (payload: SellerProductPayload) => {
+  const handleSaveProductModal = async (
+    payload: SellerProductPayload,
+    options?: { idempotencyKey?: string }
+  ) => {
     if (
       !sellerProfile ||
       sellerProfile.verificationStatus !== 'verified' ||
@@ -598,7 +601,9 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
         setEditingProduct(null);
         onShowToast(`Updated "${payload.name}" successfully.`, 'success');
       } else {
-        await SellerClient.publishProduct(payload);
+        await SellerClient.publishProduct(payload, {
+          idempotencyKey: options?.idempotencyKey,
+        });
         await refreshProducts();
         setShowProductModal(false);
         setEditingProduct(null);
@@ -612,7 +617,7 @@ export const SellerPage: React.FC<SellerPageProps> = ({ onShowToast }) => {
     } catch (err: any) {
       if (isSessionExpiredError(err)) {
         requestReauth('Your session expired. Sign in again to save your product listing.', () =>
-          handleSaveProductModal(payload)
+          handleSaveProductModal(payload, options)
         );
         return;
       }

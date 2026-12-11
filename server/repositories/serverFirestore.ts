@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { AsyncLocalStorage } from 'async_hooks';
 import {
   initializeApp,
   getApps,
@@ -21,8 +22,32 @@ import {
   resolveServerFirebaseConfig,
   parseServiceAccountCredentialJson,
 } from '../config/firebaseEnvironment';
+import {
+  userFirestoreGetDoc,
+  userFirestoreGetDocs,
+  userFirestoreCommitWrites,
+  UserScopedWriteOp,
+  __setTestUserFirestoreFetch,
+  __clearPreviewIdempotencyStoreForTests,
+} from './userScopedFirestore';
 
 export type { FirebaseConfig, FirebaseIsolationReport };
+export { __setTestUserFirestoreFetch, __clearPreviewIdempotencyStoreForTests };
+
+export interface RequestUserAuthContext {
+  uid: string;
+  token: string;
+}
+
+const requestUserAuthStorage = new AsyncLocalStorage<RequestUserAuthContext>();
+
+export function runWithRequestUserAuth<T>(ctx: RequestUserAuthContext, fn: () => T): T {
+  return requestUserAuthStorage.run(ctx, fn);
+}
+
+export function getRequestUserAuth(): RequestUserAuthContext | undefined {
+  return requestUserAuthStorage.getStore();
+}
 
 export class PersistenceError extends Error {
   public readonly code: string;
@@ -299,6 +324,7 @@ const testMemoryStore = new Map<string, any>();
 let testTxQueue: Promise<void> = Promise.resolve();
 let testSimulateProductionPersistence = false;
 let testForceFirestoreFailure = false;
+let testForceAdminPermissionDenied = false;
 let testAuthVerifierOverride: AdminAuthVerifierLike | null = null;
 let testStorageAdapterOverride: StorageBucketAdapterLike | null = null;
 
@@ -309,7 +335,7 @@ function assertTestEnvironment(hookName: string): void {
 }
 
 function isUsingInMemoryTestStore(): boolean {
-  return process.env.NODE_ENV === 'test' && !testSimulateProductionPersistence;
+  return process.env.NODE_ENV === 'test' && !testSimulateProductionPersistence && !testForceAdminPermissionDenied;
 }
 
 export function isTestInMemoryMode(): boolean {
@@ -338,6 +364,11 @@ export function __setTestForceFirestoreFailure(enabled: boolean): void {
   testForceFirestoreFailure = enabled;
 }
 
+export function __setTestForceAdminPermissionDenied(enabled: boolean): void {
+  assertTestEnvironment('__setTestForceAdminPermissionDenied');
+  testForceAdminPermissionDenied = enabled;
+}
+
 export function __setTestAdminAuthVerifier(verifier: AdminAuthVerifierLike | null): void {
   assertTestEnvironment('__setTestAdminAuthVerifier');
   testAuthVerifierOverride = verifier;
@@ -351,10 +382,13 @@ export function __setTestStorageAdapter(adapter: StorageBucketAdapterLike | null
 export function __resetAllTestHooks(): void {
   if (process.env.NODE_ENV !== 'test') return;
   testMemoryStore.clear();
+  __clearPreviewIdempotencyStoreForTests();
   testSimulateProductionPersistence = false;
   testForceFirestoreFailure = false;
+  testForceAdminPermissionDenied = false;
   testAuthVerifierOverride = null;
   testStorageAdapterOverride = null;
+  __setTestUserFirestoreFetch(null);
 }
 
 export function getAdminAuth(): AdminAuthVerifierLike | Auth {
@@ -669,6 +703,57 @@ function wrapTestDocSnapshot(id: string, ref: any, data: any | undefined) {
   };
 }
 
+function isAdminPermissionDeniedError(err: any): boolean {
+  if (!err) return false;
+  const code = err?.code;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 7 ||
+    code === 16 ||
+    code === 'permission-denied' ||
+    code === 'PERMISSION_DENIED' ||
+    code === 'unauthenticated' ||
+    code === 'UNAUTHENTICATED' ||
+    msg.includes('permission_denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('could not load the default credentials') ||
+    msg.includes('default credentials') ||
+    msg.includes('could not refresh access token') ||
+    msg.includes('metadata') ||
+    msg.includes('insufficient permission')
+  );
+}
+
+function canUseUserScopedFirestoreFallback(): boolean {
+  if (process.env.NODE_ENV === 'production') return false;
+  if (testForceFirestoreFailure && process.env.NODE_ENV === 'test') return false;
+  const credEval = evaluateAdminCredentialState();
+  if (credEval.state !== 'missing') return false;
+  const userAuth = getRequestUserAuth();
+  if (!userAuth || !userAuth.token) return false;
+  const activeCfg = getActiveFirebaseEnvironmentReport().config;
+  return Boolean(activeCfg.projectId && activeCfg.firestoreDatabaseId && activeCfg.apiKey);
+}
+
+function shouldDirectPreviewUserRestFallback(): boolean {
+  if (!canUseUserScopedFirestoreFallback()) return false;
+  if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') return false;
+  return true;
+}
+
+function mapRestErrorStatus(statusCode: unknown): number {
+  if (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
+    return statusCode;
+  }
+  return 503;
+}
+
+function makeSimulatedPermissionDeniedError(): Error & { code: number } {
+  const err: any = new Error('7 PERMISSION_DENIED: Simulated Admin IAM permission denied in preview.');
+  err.code = 7;
+  return err;
+}
+
 function matchesFilters(val: any, filters: QueryFilterSpec[]): boolean {
   for (const f of filters) {
     const fieldVal = f.field.split('.').reduce((acc, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), val);
@@ -787,6 +872,137 @@ export function serverTimestamp() {
   return FieldValue.serverTimestamp();
 }
 
+async function executeUserScopedGetDoc(docPath: string, ref: any): Promise<any> {
+  const userAuth = getRequestUserAuth()!;
+  const activeCfg = getActiveFirebaseEnvironmentReport().config;
+  try {
+    const restSnap = await userFirestoreGetDoc(docPath, userAuth.token, activeCfg);
+    return wrapTestDocSnapshot(restSnap.id || ref.id, ref, restSnap.exists ? restSnap.data : undefined);
+  } catch (restErr: any) {
+    const restStatus = mapRestErrorStatus(restErr?.statusCode);
+    throw new PersistenceError(
+      'PERSISTENCE_READ_FAILED',
+      `Firestore read failed for '${docPath}': ${restErr?.message || 'Permission denied'}`,
+      restStatus,
+      restErr
+    );
+  }
+}
+
+async function executeUserScopedCommitWrite(
+  op: UserScopedWriteOp,
+  code: string,
+  verb: string,
+  docPath: string
+): Promise<void> {
+  const userAuth = getRequestUserAuth()!;
+  const activeCfg = getActiveFirebaseEnvironmentReport().config;
+  try {
+    await userFirestoreCommitWrites([op], userAuth.token, activeCfg);
+  } catch (restErr: any) {
+    const restStatus = mapRestErrorStatus(restErr?.statusCode);
+    throw new PersistenceError(
+      code,
+      `Firestore ${verb} failed for '${docPath}': ${restErr?.message || 'Permission denied'}`,
+      restStatus,
+      restErr
+    );
+  }
+}
+
+async function executeUserScopedGetDocs(meta: QueryDescriptor): Promise<any> {
+  const userAuth = getRequestUserAuth()!;
+  const activeCfg = getActiveFirebaseEnvironmentReport().config;
+  try {
+    const rows = await userFirestoreGetDocs(meta.path, meta.filters, userAuth.token, activeCfg);
+    const docs = rows.map((row) => wrapTestDocSnapshot(row.id, db.doc(`${meta.path}/${row.id}`), row.data));
+    return { docs, empty: docs.length === 0, size: docs.length };
+  } catch (restErr: any) {
+    const restStatus = mapRestErrorStatus(restErr?.statusCode);
+    throw new PersistenceError(
+      'PERSISTENCE_QUERY_FAILED',
+      `Firestore query failed for '${meta.path}': ${restErr?.message || 'Permission denied'}`,
+      restStatus,
+      restErr
+    );
+  }
+}
+
+async function executeUserScopedTransaction<T>(
+  updateFunction: (transaction: TransactionLike) => Promise<T>
+): Promise<T> {
+  const userAuth = getRequestUserAuth()!;
+  const activeCfg = getActiveFirebaseEnvironmentReport().config;
+  const stagedOps: UserScopedWriteOp[] = [];
+  const readCache = new Map<string, any>();
+
+  const restTxApi: TransactionLike = {
+    async get(refOrQuery: any) {
+      const meta = typeof refOrQuery === 'object' ? queryMetadataMap.get(refOrQuery) : undefined;
+      if (meta || (refOrQuery && typeof refOrQuery.where === 'function' && typeof refOrQuery.doc === 'function')) {
+        const qMeta = meta || { path: getRefPath(refOrQuery), filters: [] };
+        const rows = await userFirestoreGetDocs(qMeta.path, qMeta.filters, userAuth.token, activeCfg);
+        const docs = rows.map((row) =>
+          wrapTestDocSnapshot(row.id, db.doc(`${qMeta.path}/${row.id}`), row.data)
+        );
+        return { docs, empty: docs.length === 0, size: docs.length };
+      }
+
+      const docPath = getRefPath(refOrQuery);
+      const id = refOrQuery?.id || docPath.split('/').pop() || '';
+      const snap = await userFirestoreGetDoc(docPath, userAuth.token, activeCfg);
+      if (snap.exists) {
+        readCache.set(docPath, snap.data);
+      }
+      return wrapTestDocSnapshot(id, refOrQuery, snap.exists ? snap.data : undefined);
+    },
+    set(ref: any, data: any, options?: { merge?: boolean }) {
+      stagedOps.push({
+        type: 'set',
+        docPath: getRefPath(ref),
+        data,
+        merge: Boolean(options?.merge),
+      });
+      return restTxApi;
+    },
+    update(ref: any, data: any) {
+      stagedOps.push({
+        type: 'update',
+        docPath: getRefPath(ref),
+        data,
+      });
+      return restTxApi;
+    },
+    delete(ref: any) {
+      stagedOps.push({
+        type: 'delete',
+        docPath: getRefPath(ref),
+      });
+      return restTxApi;
+    },
+  };
+
+  try {
+    const result = await updateFunction(restTxApi);
+    await userFirestoreCommitWrites(stagedOps, userAuth.token, activeCfg);
+    return result;
+  } catch (restErr: any) {
+    if (restErr?.name === 'CommerceError' || restErr?.name === 'PersistenceError') {
+      throw restErr;
+    }
+    if (typeof restErr?.message === 'string' && /^[A-Z0-9_]+:/.test(restErr.message)) {
+      throw restErr;
+    }
+    const restStatus = mapRestErrorStatus(restErr?.statusCode);
+    throw new PersistenceError(
+      'PERSISTENCE_TRANSACTION_FAILED',
+      `Firestore transaction failed: ${restErr?.message || 'Permission denied'}`,
+      restStatus,
+      restErr
+    );
+  }
+}
+
 export async function getDoc(ref: any): Promise<any> {
   const docPath = getRefPath(ref);
 
@@ -805,10 +1021,20 @@ export async function getDoc(ref: any): Promise<any> {
     return wrapTestDocSnapshot(ref.id || docPath.split('/').pop() || '', ref, undefined);
   }
 
+  if (shouldDirectPreviewUserRestFallback()) {
+    return await executeUserScopedGetDoc(docPath, ref);
+  }
+
   try {
+    if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') {
+      throw makeSimulatedPermissionDeniedError();
+    }
     const snap = await ref.get();
     return wrapAdminDocSnapshot(snap, ref.id);
   } catch (err: any) {
+    if (isAdminPermissionDeniedError(err) && canUseUserScopedFirestoreFallback()) {
+      return await executeUserScopedGetDoc(docPath, ref);
+    }
     throw new PersistenceError(
       'PERSISTENCE_READ_FAILED',
       `Firestore read failed for '${docPath}': ${err?.message || 'Unknown persistence error'}`,
@@ -839,13 +1065,26 @@ export async function setDoc(ref: any, data: any, options?: { merge?: boolean })
     return;
   }
 
+  const writeOp: UserScopedWriteOp = { type: 'set', docPath, data, merge: Boolean(options?.merge) };
+  if (shouldDirectPreviewUserRestFallback()) {
+    await executeUserScopedCommitWrite(writeOp, 'PERSISTENCE_WRITE_FAILED', 'write', docPath);
+    return;
+  }
+
   try {
+    if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') {
+      throw makeSimulatedPermissionDeniedError();
+    }
     if (options?.merge) {
       await ref.set(data, { merge: true });
     } else {
       await ref.set(data);
     }
   } catch (err: any) {
+    if (isAdminPermissionDeniedError(err) && canUseUserScopedFirestoreFallback()) {
+      await executeUserScopedCommitWrite(writeOp, 'PERSISTENCE_WRITE_FAILED', 'write', docPath);
+      return;
+    }
     throw new PersistenceError(
       'PERSISTENCE_WRITE_FAILED',
       `Firestore write failed for '${docPath}': ${err?.message || 'Unknown persistence error'}`,
@@ -872,9 +1111,22 @@ export async function updateDoc(ref: any, data: any): Promise<void> {
     return;
   }
 
+  const writeOp: UserScopedWriteOp = { type: 'update', docPath, data };
+  if (shouldDirectPreviewUserRestFallback()) {
+    await executeUserScopedCommitWrite(writeOp, 'PERSISTENCE_UPDATE_FAILED', 'update', docPath);
+    return;
+  }
+
   try {
+    if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') {
+      throw makeSimulatedPermissionDeniedError();
+    }
     await ref.update(data);
   } catch (err: any) {
+    if (isAdminPermissionDeniedError(err) && canUseUserScopedFirestoreFallback()) {
+      await executeUserScopedCommitWrite(writeOp, 'PERSISTENCE_UPDATE_FAILED', 'update', docPath);
+      return;
+    }
     throw new PersistenceError(
       'PERSISTENCE_UPDATE_FAILED',
       `Firestore update failed for '${docPath}': ${err?.message || 'Unknown persistence error'}`,
@@ -900,9 +1152,22 @@ export async function deleteDoc(ref: any): Promise<void> {
     return;
   }
 
+  const writeOp: UserScopedWriteOp = { type: 'delete', docPath };
+  if (shouldDirectPreviewUserRestFallback()) {
+    await executeUserScopedCommitWrite(writeOp, 'PERSISTENCE_DELETE_FAILED', 'delete', docPath);
+    return;
+  }
+
   try {
+    if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') {
+      throw makeSimulatedPermissionDeniedError();
+    }
     await ref.delete();
   } catch (err: any) {
+    if (isAdminPermissionDeniedError(err) && canUseUserScopedFirestoreFallback()) {
+      await executeUserScopedCommitWrite(writeOp, 'PERSISTENCE_DELETE_FAILED', 'delete', docPath);
+      return;
+    }
     throw new PersistenceError(
       'PERSISTENCE_DELETE_FAILED',
       `Firestore delete failed for '${docPath}': ${err?.message || 'Unknown persistence error'}`,
@@ -930,7 +1195,14 @@ export async function getDocs(queryObj: any): Promise<any> {
     return queryTestStore(meta.path, meta.filters);
   }
 
+  if (shouldDirectPreviewUserRestFallback()) {
+    return await executeUserScopedGetDocs(meta);
+  }
+
   try {
+    if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') {
+      throw makeSimulatedPermissionDeniedError();
+    }
     const snap = await queryObj.get();
     return {
       docs: snap.docs.map((d: any) => wrapAdminDocSnapshot(d, d.id)),
@@ -938,6 +1210,9 @@ export async function getDocs(queryObj: any): Promise<any> {
       size: snap.size,
     };
   } catch (err: any) {
+    if (isAdminPermissionDeniedError(err) && canUseUserScopedFirestoreFallback()) {
+      return await executeUserScopedGetDocs(meta);
+    }
     throw new PersistenceError(
       'PERSISTENCE_QUERY_FAILED',
       `Firestore query failed for '${meta.path}': ${err?.message || 'Unknown persistence error'}`,
@@ -1039,8 +1314,15 @@ export async function runTransaction<T>(
     }
   }
 
+  if (shouldDirectPreviewUserRestFallback()) {
+    return await executeUserScopedTransaction(updateFunction);
+  }
+
   const targetDb = dbArg || db;
   try {
+    if (testForceAdminPermissionDenied && process.env.NODE_ENV === 'test') {
+      throw makeSimulatedPermissionDeniedError();
+    }
     return await targetDb.runTransaction(async (adminTx) => {
       const wrappedTx: TransactionLike = {
         async get(refOrQuery: any) {
@@ -1074,6 +1356,9 @@ export async function runTransaction<T>(
       return await updateFunction(wrappedTx);
     });
   } catch (err: any) {
+    if (isAdminPermissionDeniedError(err) && canUseUserScopedFirestoreFallback()) {
+      return await executeUserScopedTransaction(updateFunction);
+    }
     // Re-throw business/domain errors unmodified; wrap unexpected DB errors as PersistenceError
     if (err?.name === 'CommerceError' || err?.name === 'PersistenceError' || err?.statusCode) {
       throw err;

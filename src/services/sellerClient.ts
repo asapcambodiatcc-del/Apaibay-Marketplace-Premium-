@@ -1,6 +1,7 @@
 import { auth, db } from './firebase/config';
 import { doc, getDoc, collection, getDocs } from 'firebase/firestore';
 import { authenticatedFetch, isSessionExpiredError } from './authenticatedFetch';
+import { parseApiJsonResponse, extractApiErrorMessage } from './httpResponse';
 import {
   Seller,
   SellerLedgerEntry,
@@ -106,9 +107,9 @@ export class SellerClient {
       }),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to submit seller application.');
     if (!res.ok || !body.success || !body.seller) {
-      throw new Error(body?.error?.message || 'Failed to submit seller application.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to submit seller application.'));
     }
 
     return body.seller as Seller;
@@ -126,7 +127,7 @@ export class SellerClient {
       const res = await authenticatedFetch('/api/commerce/sellers/me', {
         dispatchSessionEvent: false,
       });
-      const body = await res.json();
+      const body = await parseApiJsonResponse<any>(res, 'Failed to load seller profile.');
       if (body.success) {
         return body.applied ? body.seller : null;
       }
@@ -159,7 +160,7 @@ export class SellerClient {
       const res = await authenticatedFetch('/api/commerce/sellers', {
         dispatchSessionEvent: false,
       });
-      const body = await res.json();
+      const body = await parseApiJsonResponse<any>(res, 'Failed to list sellers.');
       if (res.ok && body.success && Array.isArray(body.sellers)) {
         return body.sellers;
       }
@@ -199,9 +200,17 @@ export class SellerClient {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: canonicalStatus, rejectionReason }),
     });
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(
+      res,
+      'Failed to review seller application. Administrator permissions required.'
+    );
     if (!res.ok || !body.success || !body.seller) {
-      throw new Error(body?.error?.message || 'Failed to review seller application. Administrator permissions required.');
+      throw new Error(
+        extractApiErrorMessage(
+          body,
+          'Failed to review seller application. Administrator permissions required.'
+        )
+      );
     }
     return body.seller as Seller;
   }
@@ -209,16 +218,40 @@ export class SellerClient {
   /**
    * Publishes or saves a draft product listing on behalf of verified seller.
    */
-  static async publishProduct(productData: SellerProductPayload): Promise<Product> {
-    const res = await authenticatedFetch('/api/commerce/products', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(productData),
-    });
+  static async publishProduct(
+    productData: SellerProductPayload,
+    options?: {
+      idempotencyKey?: string;
+      transport?: (url: string, init: RequestInit) => Promise<Response>;
+    }
+  ): Promise<Product> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (options?.idempotencyKey) {
+      headers['Idempotency-Key'] = options.idempotencyKey;
+    }
 
-    const body = await res.json();
+    const requestInit: RequestInit = {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...productData,
+        ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+      }),
+    };
+
+    const res = options?.transport
+      ? await options.transport('/api/commerce/products', requestInit)
+      : await authenticatedFetch('/api/commerce/products', {
+          ...requestInit,
+          idempotentRetry: Boolean(options?.idempotencyKey),
+        });
+
+    const body = await parseApiJsonResponse<any>(res, 'Failed to publish product listing.');
     if (!res.ok || !body.success || !body.product) {
-      throw new Error(body?.error?.message || 'Failed to publish product listing.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to publish product listing.'));
     }
     return body.product as Product;
   }
@@ -228,17 +261,28 @@ export class SellerClient {
    */
   static async updateProduct(
     productId: string,
-    updates: Partial<SellerProductPayload>
+    updates: Partial<SellerProductPayload>,
+    options?: {
+      transport?: (url: string, init: RequestInit) => Promise<Response>;
+    }
   ): Promise<Product> {
-    const res = await authenticatedFetch(`/api/commerce/products/${encodeURIComponent(productId)}`, {
+    const url = `/api/commerce/products/${encodeURIComponent(productId)}`;
+    const requestInit: RequestInit = {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
       body: JSON.stringify(updates),
-    });
+    };
 
-    const body = await res.json();
+    const res = options?.transport
+      ? await options.transport(url, requestInit)
+      : await authenticatedFetch(url, requestInit);
+
+    const body = await parseApiJsonResponse<any>(res, 'Failed to update product listing.');
     if (!res.ok || !body.success || !body.product) {
-      throw new Error(body?.error?.message || 'Failed to update product listing.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to update product listing.'));
     }
     return body.product as Product;
   }
@@ -249,12 +293,12 @@ export class SellerClient {
   static async archiveProduct(productId: string): Promise<Product> {
     const res = await authenticatedFetch(`/api/commerce/products/${encodeURIComponent(productId)}/archive`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to archive product listing.');
     if (!res.ok || !body.success || !body.product) {
-      throw new Error(body?.error?.message || 'Failed to archive product listing.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to archive product listing.'));
     }
     return body.product as Product;
   }
@@ -268,13 +312,13 @@ export class SellerClient {
   ): Promise<{ productId: string; stock: number; inStock: boolean }> {
     const res = await authenticatedFetch(`/api/commerce/products/${encodeURIComponent(productId)}/inventory`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ stock }),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to update product inventory.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to update product inventory.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to update product inventory.'));
     }
     return {
       productId: body.productId,
@@ -288,9 +332,9 @@ export class SellerClient {
    */
   static async getMySellerOrders(): Promise<Order[]> {
     const res = await authenticatedFetch('/api/commerce/orders');
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to retrieve store orders.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to retrieve store orders.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to retrieve store orders.'));
     }
     return body.orders || [];
   }
@@ -318,9 +362,9 @@ export class SellerClient {
         ...(trackingPayload || {}),
       }),
     });
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to update order fulfillment status.');
     if (!res.ok || !body.success || !body.order) {
-      throw new Error(body?.error?.message || 'Failed to update order fulfillment status.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to update order fulfillment status.'));
     }
     return body.order as Order;
   }
@@ -344,9 +388,9 @@ export class SellerClient {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to update shipping tracking.');
     if (!res.ok || !body.success || !body.order) {
-      throw new Error(body?.error?.message || 'Failed to update shipping tracking.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to update shipping tracking.'));
     }
     return body.order as Order;
   }
@@ -356,9 +400,9 @@ export class SellerClient {
    */
   static async getMyDisputes(): Promise<OrderDispute[]> {
     const res = await authenticatedFetch('/api/commerce/disputes');
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to retrieve order disputes.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to retrieve order disputes.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to retrieve order disputes.'));
     }
     return body.disputes || [];
   }
@@ -372,9 +416,9 @@ export class SellerClient {
   }> {
     const url = sellerId ? `/api/commerce/sellers/ledger?sellerId=${encodeURIComponent(sellerId)}` : '/api/commerce/sellers/ledger';
     const res = await authenticatedFetch(url);
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to fetch seller ledger.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to fetch seller ledger.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to fetch seller ledger.'));
     }
     return body.data;
   }
@@ -394,9 +438,9 @@ export class SellerClient {
       body: JSON.stringify({ amount, destination, sellerId, currency }),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to submit withdrawal request.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to submit withdrawal request.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to submit withdrawal request.'));
     }
     return body.payout;
   }
@@ -411,9 +455,9 @@ export class SellerClient {
     const queryStr = params.toString() ? `?${params.toString()}` : '';
 
     const res = await authenticatedFetch(`/api/commerce/sellers/payouts${queryStr}`);
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to fetch payout requests.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to fetch payout requests.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to fetch payout requests.'));
     }
     return body.payouts || [];
   }
@@ -432,9 +476,9 @@ export class SellerClient {
       body: JSON.stringify({ action, reason }),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to process payout review.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to process payout review.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to process payout review.'));
     }
     return body.payout;
   }
@@ -452,9 +496,9 @@ export class SellerClient {
       body: JSON.stringify(params),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to record provider confirmation.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to record provider confirmation.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to record provider confirmation.'));
     }
     return body.payout;
   }
@@ -463,9 +507,9 @@ export class SellerClient {
 
   static async getMyKyc(): Promise<{ record: SellerKycRecord | null; history: KycHistoryEvent[] }> {
     const res = await authenticatedFetch('/api/commerce/kyc/me');
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to load KYC status.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to load KYC status.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to load KYC status.'));
     }
     return {
       record: body.record || null,
@@ -491,9 +535,9 @@ export class SellerClient {
       idempotentRetry: true,
       body: JSON.stringify(payload),
     });
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to submit KYC application.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to submit KYC application.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to submit KYC application.'));
     }
     return body.kyc;
   }
@@ -534,9 +578,9 @@ export class SellerClient {
         documentNumber,
       }),
     });
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to upload KYC document.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to upload KYC document.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to upload KYC document.'));
     }
     return body.document;
   }
@@ -552,9 +596,9 @@ export class SellerClient {
         headers: { 'Content-Type': 'application/json' },
       }
     );
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Failed to authorize document preview.');
     if (!res.ok || !body.success) {
-      throw new Error(body?.error?.message || 'Failed to authorize document preview.');
+      throw new Error(extractApiErrorMessage(body, 'Failed to authorize document preview.'));
     }
     return {
       viewUrl: body.viewUrl,

@@ -8,6 +8,7 @@ import {
   SellerProfile,
   SellerRegistrationOptions,
 } from '../SellerRepository';
+import { parseApiJsonResponse, extractApiErrorMessage } from '../../services/httpResponse';
 
 const SELLERS_COLLECTION = 'sellers';
 
@@ -105,9 +106,9 @@ export class FirebaseSellerRepository implements SellerRepository {
       }),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(res, 'Seller registration rejected by backend.');
     if (!res.ok || !body.success || !body.seller) {
-      throw new Error(body?.error?.message || 'Seller registration rejected by backend.');
+      throw new Error(extractApiErrorMessage(body, 'Seller registration rejected by backend.'));
     }
 
     return body.seller as Seller;

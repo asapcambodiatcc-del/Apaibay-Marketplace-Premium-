@@ -10,6 +10,7 @@ import { Product, CategoryItem } from '../../types';
 import { ProductRepository, ProductFilters } from '../ProductRepository';
 import { PRODUCTS, CATEGORIES } from '../../data/mockData';
 import { recordFirestoreError } from '../../services/firebase/quotaCircuitBreaker';
+import { parseApiJsonResponse, extractApiErrorMessage } from '../../services/httpResponse';
 
 const PRODUCTS_COLLECTION = 'products';
 const CATEGORIES_COLLECTION = 'categories';
@@ -153,6 +154,7 @@ export class FirebaseProductRepository implements ProductRepository {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
@@ -167,9 +169,14 @@ export class FirebaseProductRepository implements ProductRepository {
       }),
     });
 
-    const body = await res.json();
+    const body = await parseApiJsonResponse<any>(
+      res,
+      'Only verified sellers or administrators may publish products.'
+    );
     if (!res.ok || !body.success || !body.product) {
-      throw new Error(body?.error?.message || 'Only verified sellers or administrators may publish products.');
+      throw new Error(
+        extractApiErrorMessage(body, 'Only verified sellers or administrators may publish products.')
+      );
     }
 
     const createdProduct = body.product as Product;
