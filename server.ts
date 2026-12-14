@@ -2,8 +2,13 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import {
+  getPublicCloudinaryRuntimeConfig,
+  injectPublicRuntimeConfigIntoHtml,
+} from './server/config/publicRuntimeConfig';
 import commerceRoutes from './server/routes/commerceRoutes';
 import { paymentRoutes } from './server/routes/paymentRoutes';
 import adminRoutes from './server/routes/adminRoutes';
@@ -75,6 +80,49 @@ function parseCliServerOptions(argv: string[]): { port?: number; host?: string }
     }
   }
   return { port, host };
+}
+
+export function mountProductionSpaRoutes(
+  app: express.Express,
+  distPath: string,
+  env: Record<string, string | undefined> = process.env
+): void {
+  const indexHtmlPath = path.join(distPath, 'index.html');
+  let cachedTemplate: string | null = null;
+
+  const sendSpaHtml = (res: express.Response, next: express.NextFunction) => {
+    try {
+      if (cachedTemplate === null) {
+        cachedTemplate = fs.readFileSync(indexHtmlPath, 'utf8');
+      }
+      const renderedHtml = injectPublicRuntimeConfigIntoHtml(cachedTemplate, env);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(renderedHtml);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  app.get(['/', '/index.html'], (_req, res, next) => {
+    sendSpaHtml(res, next);
+  });
+
+  app.use(express.static(distPath, { index: false }));
+
+  app.get('*', (req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
+      res.status(404).json({
+        success: false,
+        error: {
+          code: 'API_ROUTE_NOT_FOUND',
+          message: `API endpoint not found: ${req.method} ${req.originalUrl || req.path}`,
+        },
+      });
+      return;
+    }
+    sendSpaHtml(res, next);
+  });
 }
 
 async function startServer() {
@@ -217,6 +265,13 @@ async function startServer() {
     res.status(200).json({ status: 'alive' });
   });
 
+  app.get('/api/public-config', (_req, res) => {
+    res.json({
+      success: true,
+      cloudinary: getPublicCloudinaryRuntimeConfig(),
+    });
+  });
+
   app.get('/api/health/ready', async (req, res) => {
     const currentValidation = PaymentConfigService.validateEnvironment();
     const publicConfig = PaymentConfigService.getPublicPaymentConfig();
@@ -345,20 +400,7 @@ async function startServer() {
     });
   } else if (process.env.NODE_ENV === 'production') {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) {
-        res.status(404).json({
-          success: false,
-          error: {
-            code: 'API_ROUTE_NOT_FOUND',
-            message: `API endpoint not found: ${req.method} ${req.originalUrl || req.path}`,
-          },
-        });
-        return;
-      }
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    mountProductionSpaRoutes(app, distPath);
   }
 
   // Safe global error handler middleware (prevents leaking internal stack traces or secrets)

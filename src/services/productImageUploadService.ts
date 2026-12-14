@@ -88,6 +88,8 @@ export class ProductImageUploadError extends Error {
   }
 }
 
+export const RUNTIME_CONFIG_SCRIPT_ID = 'apaibay-runtime-config';
+
 const SAFE_CLOUD_NAME_REGEX = /^[a-z0-9_-]{2,80}$/i;
 const SAFE_PRESET_NAME_REGEX = /^[a-z0-9._-]{1,120}$/i;
 
@@ -102,19 +104,138 @@ declare global {
   }
 }
 
-function getDefaultClientEnv(): Record<string, any> {
-  try {
-    if (!import.meta.env) {
-      return {};
-    }
-    return {
-      VITE_CLOUDINARY_CLOUD_NAME: import.meta.env.VITE_CLOUDINARY_CLOUD_NAME,
-      VITE_CLOUDINARY_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET,
-      VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET,
-    };
-  } catch {
+export interface RuntimeCloudinaryEnvValues {
+  VITE_CLOUDINARY_CLOUD_NAME?: string;
+  VITE_CLOUDINARY_UPLOAD_PRESET?: string;
+  VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET?: string;
+}
+
+const RUNTIME_GLOBAL_KEY = '__APAIBAY_RUNTIME_CONFIG__';
+let pendingRuntimeConfigPromise: Promise<boolean> | null = null;
+
+function sanitizeRuntimeEnvObject(raw: unknown): RuntimeCloudinaryEnvValues {
+  if (!raw || typeof raw !== 'object') {
     return {};
   }
+  const obj = raw as Record<string, unknown>;
+  const out: RuntimeCloudinaryEnvValues = {};
+
+  if (typeof obj.VITE_CLOUDINARY_CLOUD_NAME === 'string' && obj.VITE_CLOUDINARY_CLOUD_NAME.trim()) {
+    out.VITE_CLOUDINARY_CLOUD_NAME = obj.VITE_CLOUDINARY_CLOUD_NAME.trim();
+  }
+  if (typeof obj.VITE_CLOUDINARY_UPLOAD_PRESET === 'string' && obj.VITE_CLOUDINARY_UPLOAD_PRESET.trim()) {
+    out.VITE_CLOUDINARY_UPLOAD_PRESET = obj.VITE_CLOUDINARY_UPLOAD_PRESET.trim();
+  }
+  if (
+    typeof obj.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET === 'string' &&
+    obj.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET.trim()
+  ) {
+    out.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET = obj.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET.trim();
+  }
+  return out;
+}
+
+export function readInjectedRuntimeClientEnv(): RuntimeCloudinaryEnvValues {
+  let fromDom: RuntimeCloudinaryEnvValues = {};
+  try {
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const el = document.getElementById(RUNTIME_CONFIG_SCRIPT_ID);
+      const rawJson = el?.textContent?.trim();
+      if (rawJson) {
+        fromDom = sanitizeRuntimeEnvObject(JSON.parse(rawJson));
+      }
+    }
+  } catch {
+    fromDom = {};
+  }
+
+  let fromGlobal: RuntimeCloudinaryEnvValues = {};
+  try {
+    fromGlobal = sanitizeRuntimeEnvObject((globalThis as Record<string, unknown>)[RUNTIME_GLOBAL_KEY]);
+  } catch {
+    fromGlobal = {};
+  }
+
+  return {
+    VITE_CLOUDINARY_CLOUD_NAME:
+      fromGlobal.VITE_CLOUDINARY_CLOUD_NAME || fromDom.VITE_CLOUDINARY_CLOUD_NAME,
+    VITE_CLOUDINARY_UPLOAD_PRESET:
+      fromGlobal.VITE_CLOUDINARY_UPLOAD_PRESET || fromDom.VITE_CLOUDINARY_UPLOAD_PRESET,
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET:
+      fromGlobal.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET || fromDom.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET,
+  };
+}
+
+export async function fetchRuntimeCloudinaryConfig(
+  fetchImpl: typeof fetch = fetch
+): Promise<boolean> {
+  if (typeof fetchImpl !== 'function') return false;
+  if (pendingRuntimeConfigPromise) {
+    return pendingRuntimeConfigPromise;
+  }
+
+  pendingRuntimeConfigPromise = (async () => {
+    try {
+      const res = await fetchImpl('/api/public-config', {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) return false;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) return false;
+      const payload = await res.json();
+      const cleaned = sanitizeRuntimeEnvObject(payload?.cloudinary);
+      if (
+        !cleaned.VITE_CLOUDINARY_CLOUD_NAME &&
+        !cleaned.VITE_CLOUDINARY_UPLOAD_PRESET &&
+        !cleaned.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET
+      ) {
+        return false;
+      }
+      const prev = sanitizeRuntimeEnvObject((globalThis as Record<string, unknown>)[RUNTIME_GLOBAL_KEY]);
+      (globalThis as Record<string, unknown>)[RUNTIME_GLOBAL_KEY] = {
+        ...prev,
+        ...cleaned,
+      };
+      return true;
+    } catch {
+      return false;
+    } finally {
+      pendingRuntimeConfigPromise = null;
+    }
+  })();
+
+  return pendingRuntimeConfigPromise;
+}
+
+function getDefaultClientEnv(): Record<string, any> {
+  const runtimeEnv = readInjectedRuntimeClientEnv();
+  let buildEnv: Record<string, any> = {};
+  try {
+    if (import.meta.env) {
+      buildEnv = {
+        VITE_CLOUDINARY_CLOUD_NAME: import.meta.env.VITE_CLOUDINARY_CLOUD_NAME,
+        VITE_CLOUDINARY_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET,
+        VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: import.meta.env.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET,
+      };
+    }
+  } catch {
+    buildEnv = {};
+  }
+
+  const pick = (key: keyof RuntimeCloudinaryEnvValues): string | undefined => {
+    const buildVal = typeof buildEnv[key] === 'string' ? buildEnv[key].trim() : '';
+    if (buildVal) return buildVal;
+    const runtimeVal = typeof runtimeEnv[key] === 'string' ? runtimeEnv[key].trim() : '';
+    return runtimeVal || undefined;
+  };
+
+  return {
+    VITE_CLOUDINARY_CLOUD_NAME: pick('VITE_CLOUDINARY_CLOUD_NAME'),
+    VITE_CLOUDINARY_UPLOAD_PRESET: pick('VITE_CLOUDINARY_UPLOAD_PRESET'),
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: pick('VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET'),
+  };
 }
 
 /**

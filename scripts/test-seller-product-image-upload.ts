@@ -1,7 +1,14 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import express from 'express';
 import commerceRoutes from '../server/routes/commerceRoutes';
+import appPromise, { mountProductionSpaRoutes } from '../server';
+import {
+  getPublicCloudinaryRuntimeConfig,
+  injectPublicRuntimeConfigIntoHtml,
+  RUNTIME_CONFIG_SCRIPT_ID,
+} from '../server/config/publicRuntimeConfig';
 import {
   db,
   doc,
@@ -12,6 +19,7 @@ import { AuthenticatedUser } from '../server/auth/roles';
 import { validateProductFormInput } from '../src/components/seller/sellerUtils';
 import {
   buildUnsignedUploadFormData,
+  fetchRuntimeCloudinaryConfig,
   MAX_PRODUCT_IMAGE_BYTES,
   MAX_PRODUCT_VIDEO_BYTES,
   PRODUCT_IMAGE_ACCEPT_ATTRIBUTE,
@@ -792,6 +800,199 @@ async function runTests() {
     );
   } finally {
     server.close();
+  }
+
+  // 7. Render / Container runtime Cloudinary configuration delivery (without build-time VITE_* baking or secret leaks)
+  console.log('\n7. Container Runtime Cloudinary Config Injection & /api/public-config Verification');
+  const extractedSafe = getPublicCloudinaryRuntimeConfig({
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
+    VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
+    CLOUDINARY_API_KEY: '999999999_secret_api_key',
+    CLOUDINARY_API_SECRET: 'super_secret_do_not_expose',
+    KYC_VIEW_TOKEN_SECRET: 'kyc_secret_value_should_never_appear',
+    FIREBASE_SERVICE_ACCOUNT_JSON: '{"private_key":"secret"}',
+  });
+  const extractedJson = JSON.stringify(extractedSafe);
+  assert(
+    extractedSafe.VITE_CLOUDINARY_CLOUD_NAME === 'lm4tlscj' &&
+      extractedSafe.VITE_CLOUDINARY_UPLOAD_PRESET === 'apaibay_product_images' &&
+      extractedSafe.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET === 'apaibay_product_videos' &&
+      !extractedJson.includes('CLOUDINARY_API_KEY') &&
+      !extractedJson.includes('CLOUDINARY_API_SECRET') &&
+      !extractedJson.includes('super_secret') &&
+      !extractedJson.includes('KYC_VIEW_TOKEN_SECRET') &&
+      !extractedJson.includes('FIREBASE_SERVICE_ACCOUNT_JSON'),
+    'getPublicCloudinaryRuntimeConfig strictly allowlists the 3 public Cloudinary vars and never exposes API keys or secrets'
+  );
+
+  const rejectedUnsafe = getPublicCloudinaryRuntimeConfig({
+    VITE_CLOUDINARY_CLOUD_NAME: '</script><script>alert(1)</script>',
+    VITE_CLOUDINARY_UPLOAD_PRESET: '../bad_preset',
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
+  });
+  assert(
+    !rejectedUnsafe.VITE_CLOUDINARY_CLOUD_NAME &&
+      !rejectedUnsafe.VITE_CLOUDINARY_UPLOAD_PRESET &&
+      rejectedUnsafe.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET === 'apaibay_product_videos',
+    'getPublicCloudinaryRuntimeConfig filters out malformed or script-injection values'
+  );
+
+  const sampleHtml = '<!doctype html><html><head><title>Apaibay</title></head><body><div id="root"></div></body></html>';
+  const injectedOnce = injectPublicRuntimeConfigIntoHtml(sampleHtml, {
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
+    VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
+  });
+  const injectedTwice = injectPublicRuntimeConfigIntoHtml(injectedOnce, {
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
+    VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
+  });
+  assert(
+    injectedOnce.includes(`<script id="${RUNTIME_CONFIG_SCRIPT_ID}" type="application/json">`) &&
+      (injectedTwice.match(new RegExp(RUNTIME_CONFIG_SCRIPT_ID, 'g')) || []).length === 1,
+    'injectPublicRuntimeConfigIntoHtml inserts non-executable JSON script tag idempotently'
+  );
+
+  // Simulate production Express container serving built dist/index.html where VITE_* were absent during Docker build
+  const tempDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apaibay-runtime-dist-'));
+  const prodApp = express();
+  mountProductionSpaRoutes(prodApp, tempDistDir, {
+    VITE_CLOUDINARY_CLOUD_NAME: 'lm4tlscj',
+    VITE_CLOUDINARY_UPLOAD_PRESET: 'apaibay_product_images',
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: 'apaibay_product_videos',
+    CLOUDINARY_API_KEY: 'never_expose_api_key',
+    CLOUDINARY_API_SECRET: 'never_expose_api_secret',
+  });
+  const prodServer = await new Promise<any>((resolve) => {
+    const s = prodApp.listen(0, () => resolve(s));
+  });
+
+  const savedCloudEnv = {
+    VITE_CLOUDINARY_CLOUD_NAME: process.env.VITE_CLOUDINARY_CLOUD_NAME,
+    VITE_CLOUDINARY_UPLOAD_PRESET: process.env.VITE_CLOUDINARY_UPLOAD_PRESET,
+    VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET: process.env.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET,
+    CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY,
+    CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET,
+  };
+  const savedGlobalDoc = (globalThis as any).document;
+  const savedRuntimeGlobal = (globalThis as any).__APAIBAY_RUNTIME_CONFIG__;
+
+  try {
+    fs.writeFileSync(path.join(tempDistDir, 'index.html'), sampleHtml, 'utf8');
+    const prodPort = prodServer.address().port;
+    const prodOrigin = `http://127.0.0.1:${prodPort}`;
+
+    const rootHtmlRes = await fetch(`${prodOrigin}/`);
+    const rootHtml = await rootHtmlRes.text();
+    const indexHtmlRes = await fetch(`${prodOrigin}/index.html`);
+    const indexHtml = await indexHtmlRes.text();
+    const sellerRouteRes = await fetch(`${prodOrigin}/seller`);
+    const sellerRouteHtml = await sellerRouteRes.text();
+    const apiNotFoundRes = await fetch(`${prodOrigin}/api/unknown-route`);
+    const apiNotFoundJson = await apiNotFoundRes.json();
+
+    assert(
+      rootHtmlRes.status === 200 &&
+        rootHtmlRes.headers.get('cache-control')?.includes('no-store') &&
+        rootHtml.includes(RUNTIME_CONFIG_SCRIPT_ID) &&
+        rootHtml.includes('lm4tlscj') &&
+        rootHtml.includes('apaibay_product_images') &&
+        rootHtml.includes('apaibay_product_videos') &&
+        !rootHtml.includes('never_expose_api_key') &&
+        !rootHtml.includes('never_expose_api_secret') &&
+        indexHtmlRes.status === 200 &&
+        indexHtml.includes(RUNTIME_CONFIG_SCRIPT_ID) &&
+        sellerRouteRes.status === 200 &&
+        sellerRouteHtml.includes(RUNTIME_CONFIG_SCRIPT_ID) &&
+        apiNotFoundRes.status === 404 &&
+        apiNotFoundJson.error?.code === 'API_ROUTE_NOT_FOUND',
+      'Production SPA server injects runtime Cloudinary config on /, /index.html, and /seller without exposing secrets or breaking /api 404 JSON'
+    );
+
+    const scriptMatch = rootHtml.match(
+      new RegExp(`<script id="${RUNTIME_CONFIG_SCRIPT_ID}" type="application/json">([^<]+)<\\/script>`)
+    );
+    assert(Boolean(scriptMatch?.[1]), 'Extracts valid JSON runtime payload from served HTML');
+
+    delete (globalThis as any).__APAIBAY_RUNTIME_CONFIG__;
+    (globalThis as any).document = {
+      getElementById: (id: string) =>
+        id === RUNTIME_CONFIG_SCRIPT_ID ? { textContent: scriptMatch?.[1] || '' } : null,
+    };
+    const domResolvedImg = resolveCloudinaryUploadConfig();
+    const domResolvedVid = resolveCloudinaryVideoUploadConfig();
+    assert(
+      domResolvedImg.configured &&
+        domResolvedImg.cloudName === 'lm4tlscj' &&
+        domResolvedImg.uploadPreset === 'apaibay_product_images' &&
+        domResolvedImg.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/image/upload' &&
+        domResolvedVid.configured &&
+        domResolvedVid.cloudName === 'lm4tlscj' &&
+        domResolvedVid.uploadPreset === 'apaibay_product_videos' &&
+        domResolvedVid.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/video/upload',
+      'Frontend resolves image (/image/upload) and video (/video/upload) Cloudinary configs synchronously from injected HTML script tag'
+    );
+
+    // Also test GET /api/public-config on full server.ts Express app + fetchRuntimeCloudinaryConfig fallback
+    delete (globalThis as any).document;
+    delete (globalThis as any).__APAIBAY_RUNTIME_CONFIG__;
+    process.env.VITE_CLOUDINARY_CLOUD_NAME = 'lm4tlscj';
+    process.env.VITE_CLOUDINARY_UPLOAD_PRESET = 'apaibay_product_images';
+    process.env.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET = 'apaibay_product_videos';
+    process.env.CLOUDINARY_API_KEY = 'secret_key_blocked_from_public_config';
+    process.env.CLOUDINARY_API_SECRET = 'secret_secret_blocked_from_public_config';
+
+    const fullApp = await appPromise;
+    const fullServer = await new Promise<any>((resolve) => {
+      const s = (fullApp as express.Express).listen(0, () => resolve(s));
+    });
+    const fullOrigin = `http://127.0.0.1:${fullServer.address().port}`;
+    try {
+      const pubRes = await fetch(`${fullOrigin}/api/public-config`);
+      const pubText = await pubRes.text();
+      const pubJson = JSON.parse(pubText);
+      assert(
+        pubRes.status === 200 &&
+          pubRes.headers.get('cache-control')?.includes('no-store') &&
+          pubJson.success === true &&
+          pubJson.cloudinary?.VITE_CLOUDINARY_CLOUD_NAME === 'lm4tlscj' &&
+          pubJson.cloudinary?.VITE_CLOUDINARY_UPLOAD_PRESET === 'apaibay_product_images' &&
+          pubJson.cloudinary?.VITE_CLOUDINARY_VIDEO_UPLOAD_PRESET === 'apaibay_product_videos' &&
+          !pubText.includes('secret_key_blocked_from_public_config') &&
+          !pubText.includes('secret_secret_blocked_from_public_config'),
+        'GET /api/public-config returns validated runtime Cloudinary config with no-store and zero secrets'
+      );
+
+      const hydrated = await fetchRuntimeCloudinaryConfig((input, init) => {
+        const target = typeof input === 'string' && input.startsWith('/') ? `${fullOrigin}${input}` : input;
+        return fetch(target as any, init);
+      });
+      const fetchedImg = resolveCloudinaryUploadConfig();
+      const fetchedVid = resolveCloudinaryVideoUploadConfig();
+      assert(
+        hydrated &&
+          fetchedImg.configured &&
+          fetchedImg.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/image/upload' &&
+          fetchedVid.configured &&
+          fetchedVid.uploadEndpoint === 'https://api.cloudinary.com/v1_1/lm4tlscj/video/upload',
+        'fetchRuntimeCloudinaryConfig hydrates global runtime config cleanly when HTML lacks script tag'
+      );
+    } finally {
+      fullServer.close();
+    }
+  } finally {
+    prodServer.close();
+    fs.rmSync(tempDistDir, { recursive: true, force: true });
+    if (savedGlobalDoc === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = savedGlobalDoc;
+    if (savedRuntimeGlobal === undefined) delete (globalThis as any).__APAIBAY_RUNTIME_CONFIG__;
+    else (globalThis as any).__APAIBAY_RUNTIME_CONFIG__ = savedRuntimeGlobal;
+    for (const [k, v] of Object.entries(savedCloudEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 
   console.log('\n====================================================');

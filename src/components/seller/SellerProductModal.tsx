@@ -15,6 +15,7 @@ import { Product } from '../../types';
 import { SellerProductPayload } from '../../services/sellerClient';
 import { isValidHttpImageUrl, validateProductFormInput } from './sellerUtils';
 import {
+  fetchRuntimeCloudinaryConfig,
   PRODUCT_IMAGE_ACCEPT_ATTRIBUTE,
   PRODUCT_VIDEO_ACCEPT_ATTRIBUTE,
   resolveCloudinaryUploadConfig,
@@ -122,8 +123,23 @@ export const SellerProductModal: React.FC<SellerProductModalProps> = ({
   const createIdempotencyKeyRef = useRef<string | null>(null);
   const lastCreateFingerprintRef = useRef<string | null>(null);
 
+  const [, setRuntimeConfigVersion] = useState(0);
   const cloudinaryConfig = resolveCloudinaryUploadConfig();
   const cloudinaryVideoConfig = resolveCloudinaryVideoUploadConfig();
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (cloudinaryConfig.configured && cloudinaryVideoConfig.configured) return;
+    let cancelled = false;
+    fetchRuntimeCloudinaryConfig().then((updated) => {
+      if (!cancelled && updated) {
+        setRuntimeConfigVersion((v) => v + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, cloudinaryConfig.configured, cloudinaryVideoConfig.configured]);
 
   const revokePreviewUrl = useCallback((target: UploadTarget) => {
     const existing = previewUrlsRef.current[target];
