@@ -32,9 +32,10 @@
     "test:phase2-1": "NODE_ENV=test tsx scripts/test-phase2-1-security-remediation.ts",
     "test:phase2-3": "NODE_ENV=test tsx scripts/test-phase2-3-staging-readiness.ts",
     "test:phase2-3-1": "NODE_ENV=test tsx scripts/test-phase2-3-1-isolation.ts",
+    "test:product-media": "NODE_ENV=test tsx scripts/test-product-detail-media.ts",
     "test:emulator": "firebase emulators:exec --only firestore,storage,auth --project apaibay-marketplace-premium \"NODE_ENV=test tsx scripts/test-firebase-emulators.ts\"",
     "audit:legacy-pii:dry-run": "NODE_ENV=test tsx scripts/audit-legacy-seller-pii.ts --dry-run",
-    "test:all": "npm run test:commerce && npm run test:phase5a && npm run test:phase5b && npm run test:phase5c && npm run test:phase6 && npm run test:phase7 && npm run test:phase7-1 && npm run test:phase7-3 && npm run test:phase8-1 && npm run test:phase11 && npm run test:phase12 && npm run test:responsive && npm run test:auth && npm run test:seller-fix && npm run test:crypto && npm run test:admin && npm run test:payouts && npm run test:kyc && npm run test:phase1 && npm run test:phase2-1 && npm run test:phase2-3 && npm run test:phase2-3-1"
+    "test:all": "npm run test:commerce && npm run test:phase5a && npm run test:phase5b && npm run test:phase5c && npm run test:phase6 && npm run test:phase7 && npm run test:phase7-1 && npm run test:phase7-3 && npm run test:phase8-1 && npm run test:phase11 && npm run test:phase12 && npm run test:responsive && npm run test:auth && npm run test:seller-fix && npm run test:crypto && npm run test:admin && npm run test:payouts && npm run test:kyc && npm run test:phase1 && npm run test:phase2-1 && npm run test:phase2-3 && npm run test:phase2-3-1 && npm run test:product-media"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

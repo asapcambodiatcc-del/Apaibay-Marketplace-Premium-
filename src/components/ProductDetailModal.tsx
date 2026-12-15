@@ -9,10 +9,13 @@ import {
   RotateCcw,
   Check,
   Share2,
-  ChevronRight
+  ChevronRight,
+  Package,
+  Video,
 } from 'lucide-react';
 import { Product } from '../types';
 import { useLanguage } from '../i18n/LanguageContext';
+import { resolveProductMedia } from '../utils/productMedia';
 
 interface ProductDetailModalProps {
   product: Product | null;
@@ -50,21 +53,23 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       setActiveImage(product.image || '');
       setJustAdded(false);
       setIsSubmitting(false);
+    } else {
+      setActiveImage('');
     }
-  }, [product]);
+  }, [product?.id]);
 
   if (!product) return null;
 
   const isOutOfStock = product.stock !== undefined && product.stock <= 0;
   const maxStock = product.stock !== undefined && product.stock > 0 ? product.stock : 999;
 
-  const rawImages = [
-    product.image,
-    product.secondaryImage || 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80',
-    'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=800&q=80'
-  ];
-  const images = rawImages.filter((img): img is string => typeof img === 'string' && img.trim().length > 0);
-  const displayImage = activeImage || product.image || images[0] || 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80';
+  const media = resolveProductMedia(product, {
+    expectedProductId: product.id,
+    activeImage,
+  });
+  const images = media.galleryImages;
+  const displayImage = media.mainImage;
+  const productVideoUrl = media.videoUrl;
 
   const handleAdd = () => {
     if (isOutOfStock || isSubmitting) return;
@@ -103,15 +108,23 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
         <div className="grid grid-cols-1 md:grid-cols-12 max-h-[85vh] overflow-y-auto">
           {/* Left: Gallery (md:col-span-6) */}
-          <div className="md:col-span-6 p-4 sm:p-6 bg-slate-50 dark:bg-slate-950/60 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 flex flex-col justify-between">
-            <div>
+          <div key={`modal-media-${product.id}`} className="md:col-span-6 p-4 sm:p-6 bg-slate-50 dark:bg-slate-950/60 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4">
+            <div className="space-y-4">
               {/* Main Image */}
-              <div className="relative h-60 sm:h-80 w-full rounded-2xl overflow-hidden bg-white dark:bg-slate-900 shadow-xs border border-slate-200/80 dark:border-slate-800 mb-4">
-                <img
-                  src={displayImage}
-                  alt={product.name}
-                  className="w-full h-full object-cover transition-all"
-                />
+              <div className="relative h-60 sm:h-80 w-full rounded-2xl overflow-hidden bg-white dark:bg-slate-900 shadow-xs border border-slate-200/80 dark:border-slate-800">
+                {displayImage ? (
+                  <img
+                    key={`${product.id}-${displayImage}`}
+                    src={displayImage}
+                    alt={product.name}
+                    className="w-full h-full object-cover transition-all"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 dark:text-slate-600">
+                    <Package className="w-10 h-10 mb-1.5" />
+                    <span className="text-xs font-medium">No product photo available</span>
+                  </div>
+                )}
                 {product.discountPercentage > 0 && (
                   <span className="absolute top-3 left-3 bg-red-600 text-white text-xs font-black px-2.5 py-1 rounded-full shadow-md">
                     -{product.discountPercentage}% OFF
@@ -130,21 +143,51 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               </div>
 
               {/* Thumbnails */}
-              <div className="flex gap-2 overflow-x-auto pb-1">
-                {images.map((img, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => setActiveImage(img)}
-                    className={`w-16 h-16 rounded-xl overflow-hidden border-2 transition-all cursor-pointer shrink-0 ${
-                      activeImage === img
-                        ? 'border-[#ff6a00] ring-2 ring-[#ff6a00]/30'
-                        : 'border-slate-200 dark:border-slate-700 opacity-70 hover:opacity-100'
-                    }`}
-                  >
-                    <img src={img} alt="Thumb" className="w-full h-full object-cover" />
-                  </button>
-                ))}
-              </div>
+              {images.length > 1 && (
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {images.map((img, idx) => (
+                    <button
+                      key={`${product.id}-${img}`}
+                      type="button"
+                      onClick={() => setActiveImage(img)}
+                      aria-label={`View ${product.name} image ${idx + 1}`}
+                      aria-pressed={displayImage === img}
+                      className={`w-16 h-16 rounded-xl overflow-hidden border-2 transition-all cursor-pointer shrink-0 ${
+                        displayImage === img
+                          ? 'border-[#ff6a00] ring-2 ring-[#ff6a00]/30'
+                          : 'border-slate-200 dark:border-slate-700 opacity-70 hover:opacity-100'
+                      }`}
+                    >
+                      <img src={img} alt={`${product.name} thumb ${idx + 1}`} className="w-full h-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Separate Product Video Section (hidden when product has no video) */}
+              {productVideoUrl && (
+                <section
+                  key={`modal-video-${product.id}`}
+                  aria-label="Product Video"
+                  className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2"
+                >
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                    <Video className="w-3.5 h-3.5 text-[#ff6a00]" />
+                    <span>{t('product.video', 'Product Video')}</span>
+                  </div>
+                  <div className="rounded-lg overflow-hidden bg-black">
+                    <video
+                      key={`${product.id}-${productVideoUrl}`}
+                      src={productVideoUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      aria-label={`${product.name} video`}
+                      className="w-full max-h-48 object-contain bg-black"
+                    />
+                  </div>
+                </section>
+              )}
             </div>
 
             {/* Seller Guarantee card */}

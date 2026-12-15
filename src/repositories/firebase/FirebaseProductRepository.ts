@@ -28,8 +28,8 @@ export class FirebaseProductRepository implements ProductRepository {
       const snapshot = await getDocs(colRef);
       if (!snapshot.empty) {
         this.memoryCache = snapshot.docs.map((d) => ({
-          id: d.id,
           ...(d.data() as Omit<Product, 'id'>),
+          id: d.id,
         }));
         return this.memoryCache;
       }
@@ -56,7 +56,7 @@ export class FirebaseProductRepository implements ProductRepository {
       const docRef = doc(db, PRODUCTS_COLLECTION, id);
       const docSnap = await getDoc(docRef);
       if (docSnap.exists()) {
-        return { id: docSnap.id, ...(docSnap.data() as Omit<Product, 'id'>) };
+        return { ...(docSnap.data() as Omit<Product, 'id'>), id: docSnap.id };
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, `${PRODUCTS_COLLECTION}/${id}`);

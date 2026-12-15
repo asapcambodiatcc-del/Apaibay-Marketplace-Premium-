@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useProducts } from '../context/ProductContext';
@@ -24,8 +24,10 @@ import {
   Store,
   MessageSquare,
   AlertTriangle,
+  Video,
 } from 'lucide-react';
 import { Product } from '../types';
+import { resolveProductMedia } from '../utils/productMedia';
 
 interface ProductDetailPageProps {
   onShowToast: (msg: string, type?: 'success' | 'info' | 'error') => void;
@@ -39,7 +41,11 @@ export const ProductDetailPage: React.FC<ProductDetailPageProps> = ({ onShowToas
   const { addToCart } = useCart();
   const { isInWishlist, toggleWishlist } = useWishlist();
 
-  const [product, setProduct] = useState<Product | null>(null);
+  const product = useMemo<Product | null>(() => {
+    if (!slug) return null;
+    return getProductBySlug(slug) ?? null;
+  }, [slug, getProductBySlug]);
+
   const [activeImage, setActiveImage] = useState<string>('');
   const [selectedColor, setSelectedColor] = useState<string>('');
   const [selectedSize, setSelectedSize] = useState<string>('');
@@ -49,30 +55,31 @@ export const ProductDetailPage: React.FC<ProductDetailPageProps> = ({ onShowToas
   const [justAdded, setJustAdded] = useState(false);
 
   useEffect(() => {
-    if (slug) {
-      const found = getProductBySlug(slug);
-      if (found) {
-        setProduct(found);
-        setActiveImage(found.image);
-        if (found.colors && found.colors.length > 0) {
-          setSelectedColor(found.colors[0].name);
-        } else {
-          setSelectedColor('');
-        }
-        if (found.sizes && found.sizes.length > 0) {
-          setSelectedSize(found.sizes[0]);
-        } else {
-          setSelectedSize('');
-        }
-        setQuantity(1);
-        setIsSubmitting(false);
-        setJustAdded(false);
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (product) {
+      setActiveImage(product.image || '');
+      if (product.colors && product.colors.length > 0) {
+        setSelectedColor(product.colors[0].name);
       } else {
-        setProduct(null);
+        setSelectedColor('');
       }
+      if (product.sizes && product.sizes.length > 0) {
+        setSelectedSize(product.sizes[0]);
+      } else {
+        setSelectedSize('');
+      }
+      setQuantity(1);
+      setIsSubmitting(false);
+      setJustAdded(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      setActiveImage('');
+      setSelectedColor('');
+      setSelectedSize('');
+      setQuantity(1);
+      setIsSubmitting(false);
+      setJustAdded(false);
     }
-  }, [slug, getProductBySlug]);
+  }, [product?.id]);
 
   if (loading) {
     return <RouteLoading message={t('common.loadingProduct', 'Loading product details...')} />;
@@ -90,16 +97,14 @@ export const ProductDetailPage: React.FC<ProductDetailPageProps> = ({ onShowToas
   const maxStock = product.stock !== undefined && product.stock > 0 ? product.stock : 999;
   const inWishlist = isInWishlist(product.id);
 
-  // Gallery items: main image + secondaryImage + any gallery items
-  const rawGallery = [
-    product.image,
-    ...(product.secondaryImage ? [product.secondaryImage] : []),
-    ...(product.gallery || []),
-  ];
-  const galleryImages = rawGallery.filter(
-    (img, idx, arr): img is string => typeof img === 'string' && img.trim().length > 0 && arr.indexOf(img) === idx
-  );
-  const displayImage = activeImage || product.image || galleryImages[0] || 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80';
+  // Strictly resolve media belonging only to the currently selected product
+  const media = resolveProductMedia(product, {
+    expectedProductId: product.id,
+    activeImage,
+  });
+  const galleryImages = media.galleryImages;
+  const displayImage = media.mainImage;
+  const productVideoUrl = media.videoUrl;
 
   const handleAddToCart = () => {
     if (!product || isPurchaseDisabled || isSubmitting) return;
@@ -170,14 +175,22 @@ export const ProductDetailPage: React.FC<ProductDetailPageProps> = ({ onShowToas
 
       {/* Main Showcase Section */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10">
-        {/* Left: Product Images & Gallery */}
-        <div className="lg:col-span-7 space-y-4">
+        {/* Left: Product Images, Gallery & Separate Video */}
+        <div key={`media-col-${product.id}`} className="lg:col-span-7 space-y-4">
           <div className="relative aspect-square sm:aspect-4/3 rounded-3xl overflow-hidden bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm">
-            <img
-              src={displayImage}
-              alt={product.name}
-              className="w-full h-full object-cover object-center transition-all duration-300"
-            />
+            {displayImage ? (
+              <img
+                key={`${product.id}-${displayImage}`}
+                src={displayImage}
+                alt={product.name}
+                className="w-full h-full object-cover object-center transition-all duration-300"
+              />
+            ) : (
+              <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 dark:text-slate-600">
+                <Package className="w-12 h-12 mb-2" />
+                <span className="text-xs font-medium">No product photo available</span>
+              </div>
+            )}
 
             {product.discountPercentage > 0 && (
               <span className="absolute top-4 left-4 px-3 py-1 rounded-full bg-[#ff6a00] text-white text-xs font-black shadow-md">
@@ -214,11 +227,13 @@ export const ProductDetailPage: React.FC<ProductDetailPageProps> = ({ onShowToas
             <div className="flex items-center gap-3 overflow-x-auto pb-2 scrollbar-none">
               {galleryImages.map((img, idx) => (
                 <button
-                  key={idx}
+                  key={`${product.id}-${img}`}
                   type="button"
                   onClick={() => setActiveImage(img)}
+                  aria-label={`View ${product.name} image ${idx + 1}`}
+                  aria-pressed={displayImage === img}
                   className={`relative w-20 h-20 rounded-2xl overflow-hidden shrink-0 border-2 transition-all cursor-pointer ${
-                    activeImage === img
+                    displayImage === img
                       ? 'border-[#ff6a00] scale-105 shadow-md'
                       : 'border-slate-200 dark:border-slate-800 hover:border-slate-400'
                   }`}
@@ -227,6 +242,31 @@ export const ProductDetailPage: React.FC<ProductDetailPageProps> = ({ onShowToas
                 </button>
               ))}
             </div>
+          )}
+
+          {/* Separate Product Video Section (hidden when product has no video) */}
+          {productVideoUrl && (
+            <section
+              key={`video-section-${product.id}`}
+              aria-label="Product Video"
+              className="p-3 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 space-y-2.5"
+            >
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
+                <Video className="w-4 h-4 text-[#ff6a00]" />
+                <span>{t('product.video', 'Product Video')}</span>
+              </div>
+              <div className="rounded-xl overflow-hidden bg-black border border-slate-200/60 dark:border-slate-800">
+                <video
+                  key={`${product.id}-${productVideoUrl}`}
+                  src={productVideoUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  aria-label={`${product.name} video`}
+                  className="w-full max-h-80 object-contain bg-black"
+                />
+              </div>
+            </section>
           )}
         </div>
 
